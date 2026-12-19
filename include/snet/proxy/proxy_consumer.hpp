@@ -13,6 +13,8 @@
 #include <snet/proxy/decision_engine.hpp>
 #include <snet/proxy/proxy_acceptor.hpp>
 
+#include <snet/probe/tcp_byte_writer.hpp>
+
 #include <snet/utils/print_hex.hpp>
 
 #include <casket/log/log.hpp>
@@ -94,7 +96,8 @@ public:
                 auto stream = reader.peek();
                 if (stream.empty())
                     break;
-                ctx->bufferedClientHello.insert(ctx->bufferedClientHello.end(), stream.data(), stream.data() + stream.size());
+                ctx->bufferedClientHello.insert(
+                    ctx->bufferedClientHello.end(), stream.data(), stream.data() + stream.size());
                 reader.consume(stream.size());
             }
             break;
@@ -153,8 +156,7 @@ private:
     /// @param[in] ctx     Session context.
     /// @param[in] pair    Pair state.
     /// @param[in] reader  Reader over available bytes.
-    void handleWaiting(Session* session, ProxyContext& ctx, ProxyPair& pair,
-                       snet::tcp::IStreamReader& reader)
+    void handleWaiting(Session* session, ProxyContext& ctx, ProxyPair& pair, snet::tcp::IStreamReader& reader)
     {
         if (!ctx.isDownstream)
             return;
@@ -186,9 +188,7 @@ private:
             if (consumed == 0)
                 break;
 
-            ctx.bufferedClientHello.insert(ctx.bufferedClientHello.end(),
-                                            span.data(),
-                                            span.data() + consumed);
+            ctx.bufferedClientHello.insert(ctx.bufferedClientHello.end(), span.data(), span.data() + consumed);
             reader.consume(consumed);
         }
 
@@ -197,7 +197,10 @@ private:
 
         try
         {
-            pair.serverTls->processPendingRecords(0, [](int8_t, tls::Record*) {});
+            pair.serverTls->processPendingRecords(0,
+                                                  [](int8_t, tls::Record*)
+                                                  {
+                                                  });
         }
         catch (const std::exception& e)
         {
@@ -216,7 +219,10 @@ private:
         CSK_LOG_DEBUG("Proxy: SNI=%s", pair.clientSni.c_str());
 
         pair.phase = PairPhase::Probing;
-        engine_->request(pair.clientSni, pair.serverIP, pair.serverPort, pair.downstreamKey,
+        engine_->request(pair.clientSni,
+                         pair.serverIP,
+                         pair.serverPort,
+                         pair.downstreamKey,
                          [this, session](InspectionDecision d)
                          {
                              onDecision(session, d);
@@ -266,11 +272,37 @@ private:
 
     void startMitm(Session* session, ProxyContext& ctx, ProxyPair& pair)
     {
-        pair.clientTls = std::make_unique<TlsSession>(pair.pool);
-        pair.serverTls = std::make_unique<TlsSession>(pair.pool);
+        if (!pair.clientTls)
+        {
+            CSK_LOG_ERROR("Mitm: clientTls missing (handleWaiting did not run?)");
+            pair.phase = PairPhase::Closed;
+            return;
+        }
 
-        (void)session;
-        (void)ctx;
+        pair.serverTls = std::make_unique<TlsSession>(pair.pool);
+        pair.serverTls->setMonitor(false);
+
+        /*if (mitmKey_ && mitmCert_)
+        {
+            pair.clientTls->setServerKey(AsymmKey::shallowCopy(mitmKey_));
+            pair.clientTls->setCertificate(1, Cert::shallowCopy(mitmCert_));
+        }*/
+
+        try
+        {
+            tls::ClientHello clientHello;
+            std::array<tls::ProtocolVersion, 5> versionsBuf;
+            auto policy = tls::ClientHelloPolicy::make(clientHello, *pair.serverTls, versionsBuf);
+            pair.serverTls->constructClientHello(policy);
+        }
+        catch (const std::exception& e)
+        {
+            CSK_LOG_ERROR("Mitm: constructClientHello failed: %s", e.what());
+            pair.phase = PairPhase::Closed;
+            return;
+        }
+
+        pumpTlsOutgoing(session, ctx, pair, /*toClient=*/false, pair.serverTls.get());
     }
 
     /// Bypass: relay bytes as-is.
@@ -336,18 +368,148 @@ private:
     /// @param[in] reader  Reader over available bytes.
     void forwardMitm(Session* session, ProxyContext& ctx, ProxyPair& pair, snet::tcp::IStreamReader& reader)
     {
-        (void)session;
+        auto& inTls = ctx.isDownstream ? pair.clientTls : pair.serverTls;
+        const int8_t inSide = ctx.isDownstream ? 0 : 1;
+
+        if (!inTls)
+            return;
+
+        while (reader.available() > 0)
+        {
+            auto span = reader.peek();
+            if (span.empty())
+                break;
+
+            size_t consumed = 0;
+            try
+            {
+                consumed = inTls->readRecords(span);
+            }
+            catch (const std::exception& e)
+            { /* phase=Closed; return; */
+            }
+            if (consumed == 0)
+                break;
+            reader.consume(consumed);
+
+            try
+            {
+                inTls->processPendingRecords(inSide,
+                                             [&](int8_t sideIndex, tls::Record* rec)
+                                             {
+                                                 handleHandshakeRecord(
+                                                     sideIndex, rec, pair, inTls.get() == pair.clientTls.get());
+                                             });
+            }
+            catch (const std::exception& e)
+            { /* phase=Closed; return; */
+            }
+        }
+
+        pumpTlsOutgoing(session, ctx, pair, /*toClient=*/true, pair.clientTls.get());
+        pumpTlsOutgoing(session, ctx, pair, /*toClient=*/false, pair.serverTls.get());
+    }
+
+    void pumpTlsOutgoing(Session* /*session*/, ProxyContext& ctx, ProxyPair& pair, bool toClient, tls::Session* tls)
+    {
         (void)ctx;
-        (void)pair;
-        // TODO:
-        //   1. Feed the reader into pair.clientTls (or serverTls depending on ctx).
-        //   2. processPendingRecords with a handler:
-        //        - ApplicationData → decrypt → pass to the other session.
-        //        - Handshake → handle (KeyUpdate, etc.).
-        //   3. Take outgoing from the other session, write into its txRing.
-        //
-        // For now — nothing; MITM is implemented as a separate step.
-        reader.consume(reader.available());
+
+        if (!tls)
+            return;
+
+        const uint32_t dstKey = toClient ? pair.downstreamKey : pair.upstreamKey;
+        auto* dstSession = mgr_->find(dstKey);s
+        if (!dstSession)
+            return;
+        auto* dstConn = mgr_->template getContext<TcpConnection>(dstSession);
+        if (!dstConn || dstConn->closed || !dstConn->txRing)
+            return;
+
+        probe::TcpByteWriter<SessionManagerType> writer(*tx_, dstSession);
+        tls->flush(writer);
+
+        /*if (toClient)
+            pair.bytesToClient += tls->getLastWritten();
+        else
+            pair.bytesToServer += tls->getLastWritten();*/
+    }
+
+    void handleHandshakeRecord(int8_t sideIndex, tls::Record* rec, ProxyPair& pair, bool fromClient)
+    {
+        using namespace snet::tls;
+        if (rec->getType() != RecordType::Handshake)
+        {
+            if (rec->getType() == RecordType::ChangeCipherSpec)
+            {
+                auto& outSession = fromClient ? pair.serverTls : pair.clientTls;
+                auto modified = pair.pool.acquire();
+                modified->serializeChangeCipherSpec(outSession->getRecordVersion());
+                outSession->addOutgoingRecord(sideIndex, modified);
+            }
+            return;
+        }
+
+        if (fromClient)
+        {
+            switch (rec->getHandshakeType())
+            {
+            case HandshakeType::ClientHelloCode:
+            {
+                auto ch = rec->getHandshake<ClientHello>();
+                std::array<ProtocolVersion, 5> versionsBuf;
+                auto policy = ClientHelloPolicy::make(ch, *pair.serverTls, versionsBuf);
+                pair.serverTls->constructClientHello(policy);
+                break;
+            }
+            case HandshakeType::ClientKeyExchangeCode:
+                pair.serverTls->constructClientKeyExchange(sideIndex);
+                break;
+            case HandshakeType::FinishedCode:
+                pair.serverTls->constructFinished(sideIndex);
+                break;
+            default:
+                break;
+            }
+        }
+        else
+        {
+            switch (rec->getHandshakeType())
+            {
+            case HandshakeType::ServerHelloCode:
+            {
+                auto sh = rec->getHandshake<ServerHello>();
+                auto policy = ServerHelloPolicy::make(sh, *pair.serverTls);
+                pair.clientTls->constructServerHello(policy);
+                break;
+            }
+            case HandshakeType::EncryptedExtensionsCode:
+            {
+                auto ee = rec->getHandshake<EncryptedExtensions>();
+                pair.clientTls->processEncryptedExtensions(ee);
+                auto modified = pair.pool.acquire();
+                modified->serializeHandshake(HandshakeMessage(std::move(ee)), sideIndex, *pair.clientTls);
+                pair.clientTls->addOutgoingRecord(sideIndex, modified);
+                break;
+            }
+            case HandshakeType::CertificateCode:
+                pair.clientTls->constructCertificate(sideIndex);
+                break;
+            case HandshakeType::CertificateVerifyCode:
+                pair.clientTls->constructCertificateVerify(sideIndex);
+                break;
+            case HandshakeType::ServerKeyExchangeCode:
+                pair.clientTls->constructServerKeyExchange(sideIndex);
+                break;
+            case HandshakeType::ServerHelloDoneCode:
+                pair.clientTls->constructServerHelloDone(sideIndex);
+                break;
+            case HandshakeType::FinishedCode:
+                pair.clientTls->constructFinished(sideIndex);
+                break;
+            default:
+                break;
+            }
+        }
     }
 
     /// Relay an arbitrary buffer into the upstream txRing.

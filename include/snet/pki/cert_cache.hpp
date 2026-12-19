@@ -317,7 +317,7 @@ public:
 private:
     crypto::X509CertPtr enrichCertificate(const CertFingerprint& fingerprint, const std::string& policy, const std::string& publicKey)
     {
-        // TODO: Implement certificate re-signing logic
+        // @todo: Implement certificate re-signing logic
 
         static_cast<void>(fingerprint);
         static_cast<void>(policy);
