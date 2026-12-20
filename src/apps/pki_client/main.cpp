@@ -227,7 +227,15 @@ private:
     void printResponse(const PKIManagerResponse& response, int64_t latency)
     {
         std::cout << "[Response] (latency: " << latency << " mcs)" << std::endl;
-        std::cout << response.retcode << std::endl;
+        std::cout << "retcode: " << response.retcode << std::endl;
+        if (response.body.has_value())
+        {
+            std::cout << "body: " << *response.body << std::endl;
+        }
+        else
+        {
+            std::cout << "body: <none>" << std::endl;
+        }
     }
 
     int interactiveMode()
