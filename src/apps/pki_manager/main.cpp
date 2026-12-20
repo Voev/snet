@@ -2,6 +2,8 @@
 
 #include <snet/pki/pki_manager.hpp>
 
+/// @todo: move to casket
+#include <snet/utils/finally.hpp>
 #include <casket/transport/unix_socket.hpp>
 #include <casket/server/generic_server.hpp>
 #include <casket/signal/signal_handler.hpp>
@@ -30,12 +32,12 @@ public:
     {
         // clang-format off
         parser_.add(
-            OptionBuilder("help")
+            OptionBuilder({"help", "h"})
                 .setDescription("Print help message")
                 .build()
         );
         parser_.add(
-            OptionBuilder("config", Value(&args_.configPath))
+            OptionBuilder({"config", "c"}, Value(&args_.configPath))
                 .setDescription("Path to configuration file")
                 .build()
         );
@@ -69,7 +71,7 @@ std::string getDefaultConfigPath()
     {
         throw std::runtime_error("HOME environment variable is not set");
     }
-    
+
     fs::path configPath = fs::path(home) / ".snet";
     return configPath.string();
 }
@@ -77,6 +79,10 @@ std::string getDefaultConfigPath()
 int main(int argc, char* argv[])
 {
     LogWorker logWorker(std::make_unique<ConsoleSink>());
+    Finally _{[&logWorker]()
+              {
+                  logWorker.stop();
+              }};
     int ret{EXIT_SUCCESS};
 
     try
@@ -135,8 +141,11 @@ int main(int argc, char* argv[])
                 }
             });
 
-        server.setErrorHandler([](const std::error_code& ec)
-                               { std::cerr << "Server error: " << ec.message() << std::endl; });
+        server.setErrorHandler(
+            [](const std::error_code& ec)
+            {
+                std::cerr << "Server error: " << ec.message() << std::endl;
+            });
 
         std::error_code ec{};
 
@@ -176,6 +185,5 @@ int main(int argc, char* argv[])
         ret = EXIT_FAILURE;
     }
 
-    logWorker.stop();
     return ret;
 }

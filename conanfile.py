@@ -59,7 +59,7 @@ class SecureNetwork(ConanFile):
         deps = CMakeDeps(self)
         deps.generate()
         tc = CMakeToolchain(self)
-        tc.variables["CMAKE_VERBOSE_MAKEFILE"] = "ON"
+        tc.variables["CMAKE_VERBOSE_MAKEFILE"] = "OFF"
         tc.generate()
 
     def build(self):

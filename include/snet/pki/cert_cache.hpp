@@ -8,16 +8,18 @@
 #include <iostream>
 #include <cassert>
 
+#include <casket/json/json.hpp>
 #include <casket/types/ttl_cache.hpp>
 #include <casket/lock_free/queue.hpp>
+#include <casket/client/generic_client.hpp>
 
 /// @todo move to casket
 #include <snet/pki/ttl_cache.hpp>
-
+#include <snet/pki/cert_fingerprint.hpp>
+#include <snet/pki/types.hpp>
 
 #include <snet/crypto/cert.hpp>
-#include <snet/pki/cert_fingerprint.hpp>
-
+#include <snet/crypto/asymm_key.hpp>
 
 namespace snet::pki
 {
@@ -28,35 +30,39 @@ using L2CertCache = casket::concurrency::TtlCache<CertFingerprint, crypto::X509C
 
 struct CacheConfig
 {
-    std::chrono::seconds l1Ttl{3600};     // L1 cache TTL
-    std::chrono::seconds l2Ttl{300};      // L2 cache TTL
+    std::chrono::seconds l1Ttl{3600}; // L1 cache TTL
+    std::chrono::seconds l2Ttl{300};  // L2 cache TTL
     std::chrono::seconds staleTtl{86400};
     size_t workerThreads{4};
     size_t batchSize{8};
     std::chrono::milliseconds queueTimeout{100};
     std::chrono::milliseconds popTimeout{10};
+    std::string socketPath;
+    std::chrono::milliseconds timeout{1000};
 };
 
 class WorkerPool
 {
 public:
     using Clock = std::chrono::steady_clock;
-    using EnricherFunc =
-        std::function<crypto::X509CertPtr(const CertFingerprint&, const std::string& policy, const std::string& originCert)>;
+    using EnricherFunc = std::function<crypto::X509CertPtr(const std::string& policy, const std::string& originCert,
+                                                           const std::string& forgedKey)>;
 
     struct EnrichmentTask
     {
         CertFingerprint fingerprint;
         std::string policy;
         std::string originCert;
+        std::string forgedKey;
         Clock::time_point enqueueTime;
         uint64_t attempt = 0;
 
         EnrichmentTask() = default;
-        EnrichmentTask(CertFingerprint fp, std::string p, std::string cert)
+        EnrichmentTask(CertFingerprint fp, std::string p, std::string c, std::string k)
             : fingerprint(fp)
             , policy(std::move(p))
-            , originCert(std::move(cert))
+            , originCert(std::move(c))
+            , forgedKey(std::move(k))
             , enqueueTime(Clock::now())
         {
         }
@@ -69,7 +75,11 @@ public:
     {
         for (size_t i = 0; i < config.workerThreads; ++i)
         {
-            workers.emplace_back([this] { workerLoop(); });
+            workers.emplace_back(
+                [this]
+                {
+                    workerLoop();
+                });
         }
     }
 
@@ -83,12 +93,13 @@ public:
         }
     }
 
-    void enrichAsync(const CertFingerprint key, const std::string& policy, const std::string& cert)
+    void enrichAsync(const CertFingerprint fp, const std::string& policy, const std::string& originCert,
+                     const std::string& forgedKey)
     {
         if (!running)
             return;
 
-        EnrichmentTask task(key, policy, cert);
+        EnrichmentTask task(fp, policy, originCert, forgedKey);
         requestQueue.push(task);
     }
 
@@ -153,7 +164,7 @@ private:
                     continue;
                 }
 
-                if (auto enrichedValue = enricher(task.fingerprint, task.policy, task.originCert))
+                if (auto enrichedValue = enricher(task.policy, task.originCert, task.forgedKey))
                 {
                     auto expiry = now + config.l2Ttl;
 
@@ -187,8 +198,8 @@ private:
 
             if (duration > std::chrono::seconds(5))
             {
-                std::cerr << "Slow enrichment for key: " << task.fingerprint.toString() << ", took " << duration.count() << "ms"
-                          << std::endl;
+                std::cerr << "Slow enrichment for key: " << task.fingerprint.toString() << ", took " << duration.count()
+                          << "ms" << std::endl;
             }
         }
     }
@@ -213,7 +224,8 @@ private:
 
     L2CertCache l2Cache;
     WorkerPool workerPool;
-    CacheConfig config;
+    CacheConfig config_;
+    casket::GenericClient<casket::UnixSocket> client_;
 
     static inline thread_local std::unique_ptr<L1CertCache> tl_L1Cache;
     static inline thread_local Clock::time_point tl_L2Refresh;
@@ -232,13 +244,19 @@ private:
 public:
     CertCache(const CacheConfig& cfg = CacheConfig{})
         : l2Cache(256, cfg.l2Ttl)
-        , workerPool([this](const CertFingerprint& fp, const std::string& policy, const std::string& cert)
-                     { return enrichCertificate(fp, policy, cert); }, &l2Cache, cfg)
-        , config(cfg)
+        , workerPool(
+              [this](const std::string& policy, const std::string& originCert, const std::string& forgedKey)
+              {
+                  return enrichCertificate(policy, originCert, forgedKey);
+              },
+              &l2Cache, cfg)
+        , config_(cfg)
     {
+#pragma message("is this the right place")
+        connectToServer();
     }
 
-    crypto::X509CertPtr get(X509Cert* originCert, const std::string& policy, const std::string& cert)
+    crypto::X509CertPtr get(X509Cert* originCert, const std::string& policy, Key* forgedKey)
     {
         if (!originCert)
             return nullptr;
@@ -259,19 +277,21 @@ public:
             return crypto::Cert::shallowCopy(*val);
         }
 
-        workerPool.enrichAsync(key, policy, cert);
+        auto base64OriginCert = crypto::Cert::toBase64(originCert);
+        auto base64PurgedKey = crypto::AsymmKey::toBase64(KeyType::Public, forgedKey);
+        workerPool.enrichAsync(key, policy, base64OriginCert, base64PurgedKey);
 
         return nullptr;
     }
 
-    crypto::X509CertPtr getBlocking(X509Cert* originCert, const std::string& policy, const std::string& cert,
+    crypto::X509CertPtr getBlocking(X509Cert* originCert, const std::string& policy, Key* forgedKey,
                                     std::chrono::milliseconds timeout)
     {
         auto start = Clock::now();
 
         while (true)
         {
-            if (auto val = get(originCert, policy, cert))
+            if (auto val = get(originCert, policy, forgedKey))
             {
                 return val;
             }
@@ -315,20 +335,62 @@ public:
     }
 
 private:
-    crypto::X509CertPtr enrichCertificate(const CertFingerprint& fingerprint, const std::string& policy, const std::string& publicKey)
+    bool connectToServer()
     {
-        // TODO: Implement certificate re-signing logic
+        std::error_code ec;
 
-        static_cast<void>(fingerprint);
-        static_cast<void>(policy);
-        static_cast<void>(publicKey);
+        std::cout << "Connecting to " << config_.socketPath << "..." << std::endl;
 
-        return nullptr;
+        if (!client_.connect(config_.socketPath, -1, false, ec))
+        {
+            std::cerr << "Failed to connect: " << ec.message() << std::endl;
+            return false;
+        }
+
+        if (!client_.isConnected(config_.timeout, ec))
+        {
+            std::cerr << "Connection timeout: " << ec.message() << std::endl;
+            return false;
+        }
+
+        std::cout << "Connected successfully!" << std::endl;
+        return true;
+    }
+
+    crypto::X509CertPtr enrichCertificate(const std::string& policy, const std::string& originCert,
+                                          const std::string& publicKey)
+    {
+        auto params = casket::json::Object();
+        params.insert("name", policy);
+        params.insert("subj_pubkey", originCert);
+        params.insert("origin_cert", publicKey);
+
+        snet::pki::PKIManagerCommand request;
+        request.command = "resign-cert";
+
+        casket::json::Value value(std::move(params));
+        request.args = value.toString();
+
+        std::error_code ec;
+        if (!client_.send(request, ec))
+        {
+            std::cerr << "Failed to send command: " << ec.message() << std::endl;
+            return nullptr;
+        }
+
+        auto response = client_.receive<snet::pki::PKIManagerResponse>(ec);
+        if (!response || !response->body.has_value())
+        {
+            std::cerr << "Failed to receive response: " << ec.message() << std::endl;
+            return nullptr;
+        }
+
+        return crypto::Cert::fromBase64(response->body.value());
     }
 
     void promoteToL1(const CertFingerprint& fingerprint, crypto::X509CertPtr value, Clock::time_point now)
     {
-        auto expiry = now + config.l1Ttl;
+        auto expiry = now + config_.l1Ttl;
         tl_L1Cache->put(fingerprint, std::move(value), expiry);
     }
 };
