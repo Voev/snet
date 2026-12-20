@@ -11,13 +11,13 @@ if [ ! -x "$CLIENT" ]; then
     exit 1
 fi
 
-POLICY_COUNT=1
+POLICY_COUNT=10
 
 for i in $(seq 1 ${POLICY_COUNT}); do
-    POLICY="test_policyyyy_${i}"
+    POLICY="test_policy_${i}"
     CERT_DN="CN=${POLICY}"
 
-    echo "=== [$i/10] Creating policy: $POLICY ==="
+    echo "=== [$i/${POLICY_COUNT}] Creating policy: $POLICY ==="
 
     # 1. Create the policy
     CREATE_POLICY_PARAMS="{\"name\":\"$POLICY\"}"
