@@ -7,6 +7,8 @@
 #include <sstream>
 #include <iomanip>
 
+#include <snet/utils/to_underlying.hpp>
+
 #include <casket/utils/string.hpp>
 #include <casket/nonstd/optional.hpp>
 #include <casket/json/json.hpp>
@@ -59,12 +61,17 @@ struct CommandError
     {
         if (message.empty())
         {
-            return codeToString();
+            return getDescription();
         }
-        return codeToString() + ": " + message;
+        return getDescription() + ": " + message;
     }
 
     std::string codeToString() const
+    {
+        return std::to_string(snet::to_underlying(code));
+    }
+
+    std::string getDescription() const
     {
         switch (code)
         {
