@@ -31,6 +31,8 @@ for i in $(seq 1 ${POLICY_COUNT}); do
     GEN_SS_CERT_PARAMS="{\"name\":\"$POLICY\",\"cert_dn\":\"$CERT_DN\",\"cert_validity\": 365}"
     "$CLIENT" --connect "$SOCKET_PATH" --command "gen-ss-cert $GEN_SS_CERT_PARAMS"
 
+    ENABLE_POLICY_PARAMS="{\"name\":\"$POLICY\"}"
+    "$CLIENT" --connect "$SOCKET_PATH" --command "enable-policy $ENABLE_POLICY_PARAMS"
     echo "=== Policy $POLICY is ready ==="
     echo
 done
