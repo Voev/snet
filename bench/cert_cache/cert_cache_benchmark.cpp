@@ -27,6 +27,7 @@ protected:
         crypto::CertAuthority certAuth(std::move(rootKey), "CN=Test CA for benchmark");
 
         CacheConfig config;
+        /// @todo: fix path
         config.socketPath = "/home/voev/snet_pkimgr.sock";
         config.workerThreads = std::min<size_t>(2, std::thread::hardware_concurrency());
         config.l2Ttl = std::chrono::seconds(60);
@@ -35,18 +36,25 @@ protected:
         cache = std::make_unique<CertCache>(config);
         testForgedKey = crypto::RsaAsymmKey::generate(2048);
 
-        for (int i = 0; i < st.range(0); ++i)
+        for (int i = 1; i < st.range(0); ++i)
         {
             auto originKey = crypto::RsaAsymmKey::generate(2048);
 
-            testOriginCerts.push_back(certAuth.sign(CertName(i), rootKey));
-            testPolicies.push_back("policy_" + std::to_string(i % 10));
+            testOriginCerts.push_back(certAuth.sign(CertName(i), originKey));
+            testPolicies.push_back("test_policy_" + std::to_string(i % 11));
         }
     }
 
     void TearDown(const benchmark::State&) override
     {
+        if (cache)
+        {
+            auto s = cache->getStats();
+            std::cerr << "l2=" << s.l2Size << " processed=" << s.workerProcessed << " failed=" << s.workerFailed
+                      << "\n";
+        }
         cache.reset();
+        CertCache::clearThreadLocalCache();
         testOriginCerts.clear();
         testPolicies.clear();
     }
@@ -71,9 +79,9 @@ BENCHMARK_DEFINE_F(CertCacheBenchmark, SequentialGet)(benchmark::State& state)
 }
 
 BENCHMARK_REGISTER_F(CertCacheBenchmark, SequentialGet)
-    ->Args({100})
-    ->Args({1000})
-    ->Args({10000})
+    ->Args({10})
+    //->Args({20})
+    //->Args({30})
     ->Unit(benchmark::kMicrosecond);
 
 } // namespace snet::pki
