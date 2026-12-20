@@ -85,7 +85,8 @@ struct PKIManagerResponse
 
     casket::PackResult<casket::Packer*> pack(casket::Packer& packer) const
     {
-        auto res = packer.packMapStart(1);
+        const size_t mapSize = body.has_value() ? 2 : 1;
+        auto res = packer.packMapStart(mapSize);
         if (!res)
             return casket::PackResult<casket::Packer*>(res.error());
 
@@ -96,6 +97,17 @@ struct PKIManagerResponse
         res = packer.pack(retcode);
         if (!res)
             return casket::PackResult<casket::Packer*>(res.error());
+
+        if (body.has_value())
+        {
+            res = packer.pack("body");
+            if (!res)
+                return casket::PackResult<casket::Packer*>(res.error());
+
+            res = packer.pack(*body);
+            if (!res)
+                return casket::PackResult<casket::Packer*>(res.error());
+        }
 
         return casket::PackResult<casket::Packer*>(&packer);
     }
@@ -123,6 +135,13 @@ struct PKIManagerResponse
                 if (!valueResult)
                     return casket::UnpackResult<PKIManagerResponse>(valueResult.error());
                 resp.retcode = *valueResult;
+            }
+            else if (key == "body")
+            {
+                auto valueResult = unpacker.unpackString();
+                if (!valueResult)
+                    return casket::UnpackResult<PKIManagerResponse>(valueResult.error());
+                resp.body = *valueResult;
             }
             else
             {
