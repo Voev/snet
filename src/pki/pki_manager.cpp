@@ -167,6 +167,8 @@ CommandResult<std::string> PKIManager::handleEnablePolicy(const json::Object& pa
             {
                 policyManager_->enablePolicy(policy);
             });
+
+        chain.execute();
         return success("OK: policy '" + name + "' successfully enabled");
     }
     catch (const std::exception& e)
@@ -216,7 +218,7 @@ CommandResult<std::string> PKIManager::handleGenerateKey(const json::Object& par
 
         auto policy = policyManager_->getPolicy(name);
         casket::ThrowIfTrue(policy == nullptr, "policy '{}' does not exist", name);
-        //casket::ThrowIfTrue(!policy->caKeyPath.empty(), "key for policy '{}' already set", name);
+        casket::ThrowIfTrue(!policy->caKeyPath.empty(), "key for policy '{}' already set", name);
 
         KeyPtr key;
         std::string keyPath = storageConfig_.getCAKeyPath(name);
@@ -609,27 +611,21 @@ bool PKIManager::processCommand(casket::Context<casket::UnixSocket>& ctx)
 
     if (!req.has_value())
     {
-        resp.retcode = "ERROR: " + CommandError(CommandErrorCode::InvalidArguments).codeToString();
+        resp.retcode = CommandError(CommandErrorCode::InvalidArguments).codeToString();
         return ctx.packThenSend<PKIManagerResponse>(resp, ec);
     }
 
     auto result = dispatcher_.execute(req.value().command, req.value().args);
-
     if (result.has_value())
     {
-        resp.retcode = result.value();
+        resp.retcode = "OK";
+        resp.body = result.value();
     }
     else
     {
         const auto& err = result.error();
-        if (!err.message.empty())
-        {
-            resp.retcode = "ERROR: " + err.message;
-        }
-        else
-        {
-            resp.retcode = "ERROR: " + err.codeToString();
-        }
+        resp.retcode = err.codeToString();
+        resp.body = err.getDescription();
     }
 
     return ctx.packThenSend<PKIManagerResponse>(resp, ec);
