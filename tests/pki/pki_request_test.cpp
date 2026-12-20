@@ -8,7 +8,8 @@
 
 using namespace casket::json;
 
-namespace {
+namespace
+{
 
 std::string joinErrors(const std::vector<std::string>& errors)
 {
@@ -40,10 +41,8 @@ std::shared_ptr<Schema> makeGenKeySchema()
     s->add(TypedParamSpec<std::string>("props.ec_curve", "EC curve name")
                .withDefault("secp256r1")
                .withAllowedValues({"secp256r1", "secp384r1", "secp521r1", "ed25519"}));
-    s->add(TypedParamSpec<bool>("props.save_file", "Output file path")
-               .withDefault(true));
-    s->add(TypedParamSpec<std::string>("protect.password",
-                                       "Password for key protection"));
+    s->add(TypedParamSpec<bool>("props.save_file", "Output file path").withDefault(true));
+    s->add(TypedParamSpec<std::string>("protect.password", "Password for key protection"));
 
     return s;
 }
@@ -56,7 +55,7 @@ TEST(SchemaGenKey, MinimalValid)
 
     auto root = makeObject({
         {"name", Value{"my-key"}},
-        {"alg",  Value{"rsa"}},
+        {"alg", Value{"rsa"}},
     });
 
     std::vector<std::string> errors;
@@ -75,7 +74,7 @@ TEST(SchemaGenKey, MissingRequired)
     std::string all = joinErrors(errors);
 
     EXPECT_NE(all.find("name"), std::string::npos);
-    EXPECT_NE(all.find("alg"),  std::string::npos);
+    EXPECT_NE(all.find("alg"), std::string::npos);
 }
 
 TEST(SchemaGenKey, InvalidAlgValue)
@@ -84,7 +83,7 @@ TEST(SchemaGenKey, InvalidAlgValue)
 
     auto root = makeObject({
         {"name", Value{"my-key"}},
-        {"alg",  Value{"dsa"}},
+        {"alg", Value{"dsa"}},
     });
 
     std::vector<std::string> errors;
@@ -103,8 +102,8 @@ TEST(SchemaGenKey, RsaBitsOutOfRange)
         {"rsa_bits", Value{Integer{512}}},
     });
     auto root = makeObject({
-        {"name",  Value{"my-key"}},
-        {"alg",   Value{"rsa"}},
+        {"name", Value{"my-key"}},
+        {"alg", Value{"rsa"}},
         {"props", std::move(props)},
     });
 
@@ -124,8 +123,8 @@ TEST(SchemaGenKey, RsaBitsInRange)
         {"rsa_bits", Value{Integer{4096}}},
     });
     auto root = makeObject({
-        {"name",  Value{"my-key"}},
-        {"alg",   Value{"rsa"}},
+        {"name", Value{"my-key"}},
+        {"alg", Value{"rsa"}},
         {"props", std::move(props)},
     });
 
@@ -141,8 +140,8 @@ TEST(SchemaGenKey, InvalidEcCurve)
         {"ec_curve", Value{"brainpoolP256r1"}},
     });
     auto root = makeObject({
-        {"name",  Value{"my-key"}},
-        {"alg",   Value{"ec"}},
+        {"name", Value{"my-key"}},
+        {"alg", Value{"ec"}},
         {"props", std::move(props)},
     });
 
@@ -159,8 +158,8 @@ TEST(SchemaGenKey, UnknownTopLevelParam)
 
     auto root = makeObject({
         {"name", Value{"my-key"}},
-        {"alg",  Value{"rsa"}},
-        {"foo",  Value{"bar"}},
+        {"alg", Value{"rsa"}},
+        {"foo", Value{"bar"}},
     });
 
     std::vector<std::string> errors;
@@ -176,11 +175,11 @@ TEST(SchemaGenKey, UnknownNestedParam)
 
     auto props = makeObject({
         {"rsa_bits", Value{Integer{2048}}},
-        {"mystery",  Value{"x"}},
+        {"mystery", Value{"x"}},
     });
     auto root = makeObject({
-        {"name",  Value{"my-key"}},
-        {"alg",   Value{"rsa"}},
+        {"name", Value{"my-key"}},
+        {"alg", Value{"rsa"}},
         {"props", std::move(props)},
     });
 
@@ -197,7 +196,7 @@ TEST(SchemaGenKey, DefaultsApplied)
 
     auto root = makeObject({
         {"name", Value{"my-key"}},
-        {"alg",  Value{"rsa"}},
+        {"alg", Value{"rsa"}},
     });
 
     std::vector<std::string> errors;
@@ -233,8 +232,8 @@ TEST(SchemaGenKey, OptionalPasswordAbsent)
 
     auto protect = makeObject({});
     auto root = makeObject({
-        {"name",    Value{"my-key"}},
-        {"alg",     Value{"rsa"}},
+        {"name", Value{"my-key"}},
+        {"alg", Value{"rsa"}},
         {"protect", std::move(protect)},
     });
 
@@ -250,8 +249,8 @@ TEST(SchemaGenKey, OptionalPasswordPresent)
         {"password", Value{"s3cr3t"}},
     });
     auto root = makeObject({
-        {"name",    Value{"my-key"}},
-        {"alg",     Value{"rsa"}},
+        {"name", Value{"my-key"}},
+        {"alg", Value{"rsa"}},
         {"protect", std::move(protect)},
     });
 
@@ -265,7 +264,7 @@ TEST(SchemaGenKey, WrongTypeForName)
 
     auto root = makeObject({
         {"name", Value{Integer{123}}},
-        {"alg",  Value{"rsa"}},
+        {"alg", Value{"rsa"}},
     });
 
     std::vector<std::string> errors;
@@ -300,7 +299,7 @@ TEST(SchemaGenKey, MissingRequiredAndUnknown)
 
     EXPECT_NE(all.find("Required parameters missing"), std::string::npos);
     EXPECT_NE(all.find("name"), std::string::npos);
-    EXPECT_NE(all.find("alg"),  std::string::npos);
+    EXPECT_NE(all.find("alg"), std::string::npos);
     EXPECT_NE(all.find("Unknown parameters"), std::string::npos);
     EXPECT_NE(all.find("extra"), std::string::npos);
 }
@@ -310,17 +309,17 @@ TEST(SchemaGenKey, FullValid)
     auto schema = makeGenKeySchema();
 
     auto props = makeObject({
-        {"rsa_bits",  Value{Integer{3072}}},
-        {"ec_curve",  Value{"secp384r1"}},
+        {"rsa_bits", Value{Integer{3072}}},
+        {"ec_curve", Value{"secp384r1"}},
         {"save_file", Value{false}},
     });
     auto protect = makeObject({
         {"password", Value{"p@ss"}},
     });
     auto root = makeObject({
-        {"name",    Value{"full-key"}},
-        {"alg",     Value{"ec"}},
-        {"props",   std::move(props)},
+        {"name", Value{"full-key"}},
+        {"alg", Value{"ec"}},
+        {"props", std::move(props)},
         {"protect", std::move(protect)},
     });
 
@@ -334,7 +333,7 @@ TEST(SchemaGenKey, SaveFileDefaultsToTrueWhenOmitted)
 
     auto root = makeObject({
         {"name", Value{"my-key"}},
-        {"alg",  Value{"rsa"}},
+        {"alg", Value{"rsa"}},
     });
 
     auto* objBefore = root.get<Object>();
