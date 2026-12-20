@@ -45,8 +45,8 @@ class WorkerPool
 {
 public:
     using Clock = std::chrono::steady_clock;
-    using EnricherFunc = std::function<crypto::X509CertPtr(const std::string& policy, const std::string& originCert,
-                                                           const std::string& forgedKey)>;
+    using EnricherFunc = std::function<crypto::X509CertPtr(
+        size_t workerId, const std::string& policy, const std::string& originCert, const std::string& forgedKey)>;
 
     struct EnrichmentTask
     {
@@ -76,21 +76,27 @@ public:
         for (size_t i = 0; i < config.workerThreads; ++i)
         {
             workers.emplace_back(
-                [this]
+                [this, i]
                 {
-                    workerLoop();
+                    workerLoop(i);
                 });
         }
     }
 
     ~WorkerPool()
     {
-        running = false;
-        for (auto& worker : workers)
-        {
-            if (worker.joinable())
-                worker.join();
-        }
+        stop();
+    }
+
+    void stop()
+    {
+        bool expected = true;
+        if (!running.compare_exchange_strong(expected, false))
+            return;
+        for (auto& w : workers)
+            if (w.joinable())
+                w.join();
+        workers.clear();
     }
 
     void enrichAsync(const CertFingerprint fp, const std::string& policy, const std::string& originCert,
@@ -113,7 +119,7 @@ public:
     }
 
 private:
-    void workerLoop()
+    void workerLoop(size_t workerId)
     {
         std::vector<EnrichmentTask> batch;
         batch.reserve(config.batchSize);
@@ -122,34 +128,28 @@ private:
         {
             batch.clear();
 
-            auto startTime = Clock::now();
-
-            while (batch.size() < config.batchSize)
+            auto first = requestQueue.pop();
+            if (!first.has_value())
             {
-                auto popResult = requestQueue.pop();
-                if (popResult.has_value())
-                {
-                    batch.push_back(std::move(popResult.value()));
-                }
+                std::this_thread::sleep_for(config.popTimeout);
+                continue;
+            }
+            batch.push_back(std::move(first.value()));
 
-                if (Clock::now() - startTime > config.queueTimeout && !batch.empty())
+            auto deadline = Clock::now() + config.queueTimeout;
+            while (batch.size() < config.batchSize && Clock::now() < deadline)
+            {
+                auto next = requestQueue.pop();
+                if (!next.has_value())
                     break;
-
-                if (batch.empty())
-                {
-                    std::this_thread::sleep_for(config.popTimeout);
-                    continue;
-                }
+                batch.push_back(std::move(next.value()));
             }
 
-            if (batch.empty())
-                continue;
-
-            processBatch(batch);
+            processBatch(batch, workerId);
         }
     }
 
-    void processBatch(std::vector<EnrichmentTask>& batch)
+    void processBatch(std::vector<EnrichmentTask>& batch, size_t workerId)
     {
         for (auto& task : batch)
         {
@@ -164,7 +164,7 @@ private:
                     continue;
                 }
 
-                if (auto enrichedValue = enricher(task.policy, task.originCert, task.forgedKey))
+                if (auto enrichedValue = enricher(workerId, task.policy, task.originCert, task.forgedKey))
                 {
                     auto expiry = now + config.l2Ttl;
 
@@ -221,11 +221,18 @@ class CertCache
 {
 private:
     using Clock = std::chrono::steady_clock;
+    using Client = casket::GenericClient<casket::UnixSocket>;
 
-    L2CertCache l2Cache;
-    WorkerPool workerPool;
+    struct ClientSlot
+    {
+        std::unique_ptr<Client> client;
+        bool connected = false;
+    };
+
     CacheConfig config_;
-    casket::GenericClient<casket::UnixSocket> client_;
+    L2CertCache l2Cache;
+    std::vector<ClientSlot> clients_;
+    WorkerPool workerPool;
 
     static inline thread_local std::unique_ptr<L1CertCache> tl_L1Cache;
     static inline thread_local Clock::time_point tl_L2Refresh;
@@ -243,17 +250,21 @@ private:
 
 public:
     CertCache(const CacheConfig& cfg = CacheConfig{})
-        : l2Cache(256, cfg.l2Ttl)
+        : config_(cfg)
+        , l2Cache(256, cfg.l2Ttl)
+        , clients_(createClients(cfg))
         , workerPool(
-              [this](const std::string& policy, const std::string& originCert, const std::string& forgedKey)
+              [this](size_t id, const std::string& policy, const std::string& originCert, const std::string& forgedKey)
               {
-                  return enrichCertificate(policy, originCert, forgedKey);
+                  return enrichCertificate(id, policy, originCert, forgedKey);
               },
               &l2Cache, cfg)
-        , config_(cfg)
     {
-#pragma message("is this the right place")
-        connectToServer();
+    }
+
+    ~CertCache()
+    {
+        workerPool.stop();
     }
 
     crypto::X509CertPtr get(X509Cert* originCert, const std::string& policy, Key* forgedKey)
@@ -335,53 +346,75 @@ public:
     }
 
 private:
-    bool connectToServer()
+    static std::vector<ClientSlot> createClients(const CacheConfig& cfg)
     {
-        std::error_code ec;
-
-        std::cout << "Connecting to " << config_.socketPath << "..." << std::endl;
-
-        if (!client_.connect(config_.socketPath, -1, false, ec))
-        {
-            std::cerr << "Failed to connect: " << ec.message() << std::endl;
-            return false;
-        }
-
-        if (!client_.isConnected(config_.timeout, ec))
-        {
-            std::cerr << "Connection timeout: " << ec.message() << std::endl;
-            return false;
-        }
-
-        std::cout << "Connected successfully!" << std::endl;
-        return true;
+        size_t n = std::max<size_t>(1, cfg.workerThreads);
+        std::vector<ClientSlot> v;
+        v.reserve(n);
+        for (size_t i = 0; i < n; ++i)
+            v.push_back(ClientSlot{std::make_unique<Client>(), false});
+        return v;
     }
 
-    crypto::X509CertPtr enrichCertificate(const std::string& policy, const std::string& originCert,
+    crypto::X509CertPtr enrichCertificate(size_t workerId, const std::string& policy, const std::string& originCert,
                                           const std::string& publicKey)
     {
+        auto& slot = clients_[workerId];
+
+        if (!slot.connected)
+        {
+            std::error_code ec;
+            if (!slot.client->connect(config_.socketPath, -1, false, ec))
+            {
+                std::cerr << "connect failed: " << ec.message() << std::endl;
+                return nullptr;
+            }
+            if (!slot.client->isConnected(config_.timeout, ec))
+            {
+                std::cerr << "connect timeout: " << ec.message() << std::endl;
+                slot.client->close();
+                return nullptr;
+            }
+            slot.connected = true;
+        }
+
         auto params = casket::json::Object();
         params.insert("name", policy);
-        params.insert("subj_pubkey", originCert);
-        params.insert("origin_cert", publicKey);
+        params.insert("subj_pubkey", publicKey);
+        params.insert("origin_cert", originCert);
 
         snet::pki::PKIManagerCommand request;
         request.command = "resign-cert";
-
-        casket::json::Value value(std::move(params));
-        request.args = value.toString();
+        request.args = casket::json::toJson(params);
 
         std::error_code ec;
-        if (!client_.send(request, ec))
+        if (!slot.client->send(request, ec))
         {
-            std::cerr << "Failed to send command: " << ec.message() << std::endl;
+            std::cerr << "send failed: " << ec.message() << std::endl;
+            slot.client->close();
+            slot.connected = false;
             return nullptr;
         }
 
-        auto response = client_.receive<snet::pki::PKIManagerResponse>(ec);
-        if (!response || !response->body.has_value())
+        auto response = slot.client->receive<snet::pki::PKIManagerResponse>(ec);
+        if (!response)
         {
-            std::cerr << "Failed to receive response: " << ec.message() << std::endl;
+            std::cerr << "receive failed: ec=" << ec.value() << " (" << ec.message() << ")" << std::endl;
+            slot.client->close();
+            slot.connected = false;
+            return nullptr;
+        }
+
+        if (response->retcode != "OK")
+        {
+            std::cerr << "server error: retcode=" << response->retcode
+                      << " body=" << (response->body.has_value() ? *response->body : "<none>") << std::endl;
+            return nullptr;
+        }
+
+        if (!response->body.has_value() || response->body->empty())
+        {
+            std::cerr << "empty body, retcode=" << response->retcode << std::endl;
             return nullptr;
         }
 
