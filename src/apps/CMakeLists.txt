@@ -1,6 +1,7 @@
 add_subdirectory(cert_verify)
 add_subdirectory(pki_manager)
 add_subdirectory(pki_client)
+add_subdirectory(pki_cert_cache)
 add_subdirectory(driver_test)
 add_subdirectory(echo_server)
 add_subdirectory(tcp_proxy)

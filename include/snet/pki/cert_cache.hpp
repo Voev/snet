@@ -405,7 +405,7 @@ private:
             return nullptr;
         }
 
-        if (response->retcode != "OK")
+        if (response->retcode != "0")
         {
             std::cerr << "server error: retcode=" << response->retcode
                       << " body=" << (response->body.has_value() ? *response->body : "<none>") << std::endl;

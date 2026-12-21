@@ -80,7 +80,6 @@ CertManager::CertManager(const StorageConfig& config)
     , certCache_(config.certCacheSize)
 {
     db_->createIndex(0); // by fingerprint
-    db_->createIndex(1); // by policy name
 
     rebuildCache();
 }
@@ -169,18 +168,35 @@ crypto::X509CertPtr CertManager::findByFingerprint(const CertFingerprint& fp, co
     {
         return crypto::Cert::shallowCopy(*val);
     }
-    return nullptr;
+
+    auto fpValue = db::makeFieldValue(fp.toString());
+    const auto* row = db_->findByIndex(0, fpValue);
+    if (!row)
+    {
+        return nullptr;
+    }
+
+    auto record = CertificateRecord::fromRow(*row);
+    auto cert = crypto::Cert::fromStorage(record.certPath);
+    if (!cert)
+    {
+        return nullptr;
+    }
+
+    certCache_.put(record.fingerprint, crypto::Cert::shallowCopy(cert), SystemToSteady(record.notAfter));
+    return cert;
 }
 
 std::vector<CertificateRecord> CertManager::findByPolicy(const std::string& policyName) const
 {
     std::vector<CertificateRecord> result;
-
-    auto fieldValue = db::makeFieldValue(policyName);
-    const db::IRow* row = db_->findByIndex(1, fieldValue);
-    if (row)
+    for (size_t i = 0; i < db_->size(); ++i)
     {
-        result.push_back(CertificateRecord::fromRow(*row));
+        auto rec = CertificateRecord::fromRow(db_->getRow(i));
+        if (rec.policyName == policyName)
+        {
+            result.push_back(std::move(rec));
+        }
     }
     return result;
 }

@@ -80,6 +80,7 @@ struct PKIManagerCommand
 
 struct PKIManagerResponse
 {
+    /// @todo: make it integer.
     std::string retcode;
     nonstd::optional<std::string> body;
 

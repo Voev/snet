@@ -121,7 +121,7 @@ CommandResult<std::string> PKIManager::handleCreatePolicy(const json::Object& pa
     {
         std::string name = params.get<std::string>("name").value();
         policyManager_->createPolicy(name);
-        return success("OK: policy '" + name + "' was created successfully");
+        return success("policy '" + name + "' was created successfully");
     }
     catch (const std::exception& e)
     {
@@ -135,7 +135,7 @@ CommandResult<std::string> PKIManager::handleRemovePolicy(const json::Object& pa
     {
         std::string name = params.get<std::string>("name").value();
         policyManager_->removePolicy(name);
-        return success("OK: policy '" + name + "' successfully removed");
+        return success("policy '" + name + "' successfully removed");
     }
     catch (const std::exception& e)
     {
@@ -169,7 +169,7 @@ CommandResult<std::string> PKIManager::handleEnablePolicy(const json::Object& pa
             });
 
         chain.execute();
-        return success("OK: policy '" + name + "' successfully enabled");
+        return success("policy '" + name + "' successfully enabled");
     }
     catch (const std::exception& e)
     {
@@ -202,7 +202,7 @@ CommandResult<std::string> PKIManager::handleDisablePolicy(const json::Object& p
                 policyManager_->disablePolicy(policy);
             });
         chain.execute();
-        return success("OK: policy '" + name + "' successfully removed");
+        return success("policy '" + name + "' successfully removed");
     }
     catch (const std::exception& e)
     {
@@ -252,7 +252,7 @@ CommandResult<std::string> PKIManager::handleGenerateKey(const json::Object& par
             });
 
         chain.execute();
-        return success("OK: private key successfully generated for policy '" + name + "' at: " + keyPath);
+        return success("private key successfully generated for policy '" + name + "' at: " + keyPath);
     }
     catch (const std::exception& e)
     {
@@ -299,7 +299,7 @@ CommandResult<std::string> PKIManager::handleGenerateSelfSignedCert(const json::
                 policyManager_->addCertificateToPolicy(policy, certPath);
             });
         chain.execute();
-        return success("OK: self-signed certificate successfully generated for policy '" + name + "' at: " + certPath);
+        return success("self-signed certificate successfully generated for policy '" + name + "' at: " + certPath);
     }
     catch (const std::exception& e)
     {
@@ -389,7 +389,7 @@ CommandResult<std::string> PKIManager::handleAddTrustedCert(const json::Object& 
 
         trustedCertManager_->insertCertificate(id, fingerprint, cert);
 
-        return success(std::string("OK: trusted certificate successfully added"));
+        return success(std::string("trusted certificate successfully added"));
     }
     catch (const std::exception& e)
     {
@@ -611,21 +611,21 @@ bool PKIManager::processCommand(casket::Context<casket::UnixSocket>& ctx)
 
     if (!req.has_value())
     {
-        resp.retcode = CommandError(CommandErrorCode::InvalidArguments).codeToString();
+        resp.retcode = CommandError(CommandErrorCode::InvalidArguments).toString();
         return ctx.packThenSend<PKIManagerResponse>(resp, ec);
     }
 
     auto result = dispatcher_.execute(req.value().command, req.value().args);
     if (result.has_value())
     {
-        resp.retcode = "OK";
+        resp.retcode = "0";
         resp.body = result.value();
     }
     else
     {
         const auto& err = result.error();
-        resp.retcode = err.codeToString();
-        resp.body = err.getDescription();
+        resp.retcode = err.toString();
+        resp.body = err.fullDescription();
     }
 
     return ctx.packThenSend<PKIManagerResponse>(resp, ec);

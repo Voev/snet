@@ -57,7 +57,7 @@ struct CommandError
         return code != CommandErrorCode::None;
     }
 
-    std::string toString() const
+    std::string fullDescription() const
     {
         if (message.empty())
         {
@@ -66,7 +66,7 @@ struct CommandError
         return getDescription() + ": " + message;
     }
 
-    std::string codeToString() const
+    std::string toString() const
     {
         return std::to_string(snet::to_underlying(code));
     }
