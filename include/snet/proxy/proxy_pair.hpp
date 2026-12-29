@@ -39,6 +39,10 @@ struct ProxyPair
     std::unique_ptr<snet::tls::Session> clientTls;
     std::unique_ptr<snet::tls::Session> serverTls;
 
+    snet::crypto::KeyPtr forgedKey;        ///< MITM leaf key (valid in Mitm phase).
+    snet::crypto::X509CertPtr forgedCert;  ///< Forged leaf certificate signed by the proxy CA.
+
+    bool mitmHandshakeDone{false};         ///< Both TLS handshakes relayed to completion.
     bool downstreamEstablished{false};
     bool upstreamEstablished{false};
     bool downstreamClosed{false};

@@ -270,39 +270,48 @@ private:
         }
     }
 
+    /// Mitm decision: terminate TLS with forged certificate.
+    /// Set up both TLS sessions — clientTls plays the server role toward
+    /// the client (with the forged leaf certificate), serverTls plays the
+    /// client role toward the real server — then re-feed the buffered
+    /// client bytes so the relay starts.
+    ///
+    /// @param[in] session Downstream pair session.
+    /// @param[in] ctx     Downstream session context.
+    /// @param[in] pair    Pair state.
     void startMitm(Session* session, ProxyContext& ctx, ProxyPair& pair)
     {
-        if (!pair.clientTls)
-        {
-            CSK_LOG_ERROR("Mitm: clientTls missing (handleWaiting did not run?)");
-            pair.phase = PairPhase::Closed;
-            return;
-        }
-
-        pair.serverTls = std::make_unique<TlsSession>(pair.pool);
-        pair.serverTls->setMonitor(false);
-
-        /*if (mitmKey_ && mitmCert_)
-        {
-            pair.clientTls->setServerKey(AsymmKey::shallowCopy(mitmKey_));
-            pair.clientTls->setCertificate(1, Cert::shallowCopy(mitmCert_));
-        }*/
+        (void)session;
 
         try
         {
-            tls::ClientHello clientHello;
-            std::array<tls::ProtocolVersion, 5> versionsBuf;
-            auto policy = tls::ClientHelloPolicy::make(clientHello, *pair.serverTls, versionsBuf);
-            pair.serverTls->constructClientHello(policy);
+            pair.clientTls = std::make_unique<TlsSession>(pair.pool);
+            pair.clientTls->setMonitor(false);
+            pair.clientTls->setServerKey(pair.forgedKey.get());
+            pair.clientTls->setCertificate(1, crypto::Cert::shallowCopy(pair.forgedCert.get()));
+
+            pair.serverTls = std::make_unique<TlsSession>(pair.pool);
+            pair.serverTls->setMonitor(false);
+
+            if (!ctx.bufferedClientHello.empty())
+            {
+                size_t consumed = 0;
+                relayMitmBytes(pair,
+                               true,
+                               {ctx.bufferedClientHello.data(), ctx.bufferedClientHello.size()},
+                               consumed);
+                ctx.bufferedClientHello.clear();
+            }
+
+            flushMitm(pair);
+
+            CSK_LOG_INFO("proxy: MITM started for %s", pair.clientSni.c_str());
         }
         catch (const std::exception& e)
         {
-            CSK_LOG_ERROR("Mitm: constructClientHello failed: %s", e.what());
+            CSK_LOG_ERROR("proxy: MITM start failed for %s: %s", pair.clientSni.c_str(), e.what());
             pair.phase = PairPhase::Closed;
-            return;
         }
-
-        pumpTlsOutgoing(session, ctx, pair, /*toClient=*/false, pair.serverTls.get());
     }
 
     /// Bypass: relay bytes as-is.
@@ -356,58 +365,250 @@ private:
             tx_->pump(dstSession);
     }
 
-    /// MITM: decrypt, process, re-encrypt.
-    /// Skeleton — the full logic is more involved; only structure here.
-    /// Feed the reader into the appropriate TLS session, process records,
-    /// and emit outgoing bytes to the peer. Currently a placeholder that
-    /// drains the reader.
+    /// MITM: decrypt, relay, re-encrypt.
+    /// Feed the reader into the TLS session facing the incoming side,
+    /// mirror handshake records onto the opposite TLS session, forward
+    /// decrypted application data, and flush outgoing records of both
+    /// sessions to their connections.
     ///
-    /// @param[in] session Pair session (unused).
-    /// @param[in] ctx     Session context (unused).
-    /// @param[in] pair    Pair state (unused).
+    /// @param[in] session Pair session.
+    /// @param[in] ctx     Session context.
+    /// @param[in] pair    Pair state (byte counters updated).
     /// @param[in] reader  Reader over available bytes.
     void forwardMitm(Session* session, ProxyContext& ctx, ProxyPair& pair, snet::tcp::IStreamReader& reader)
     {
-        auto& inTls = ctx.isDownstream ? pair.clientTls : pair.serverTls;
-        const int8_t inSide = ctx.isDownstream ? 0 : 1;
+        (void)session;
 
-        if (!inTls)
-            return;
+        const bool fromClient = ctx.isDownstream;
 
         while (reader.available() > 0)
         {
-            auto span = reader.peek();
-            if (span.empty())
+            auto stream = reader.peek();
+            if (stream.empty())
                 break;
 
             size_t consumed = 0;
-            try
+            if (!relayMitmBytes(pair, fromClient, stream, consumed))
             {
-                consumed = inTls->readRecords(span);
+                pair.phase = PairPhase::Closed;
+                return;
             }
-            catch (const std::exception& e)
-            { /* phase=Closed; return; */
-            }
+
             if (consumed == 0)
-                break;
+                break; // incomplete TLS record — wait for more bytes
+
             reader.consume(consumed);
 
-            try
-            {
-                inTls->processPendingRecords(inSide,
-                                             [&](int8_t sideIndex, tls::Record* rec)
-                                             {
-                                                 handleHandshakeRecord(
-                                                     sideIndex, rec, pair, inTls.get() == pair.clientTls.get());
-                                             });
-            }
-            catch (const std::exception& e)
-            { /* phase=Closed; return; */
-            }
+            if (fromClient)
+                pair.bytesToServer += consumed;
+            else
+                pair.bytesToClient += consumed;
         }
 
-        pumpTlsOutgoing(session, ctx, pair, /*toClient=*/true, pair.clientTls.get());
-        pumpTlsOutgoing(session, ctx, pair, /*toClient=*/false, pair.serverTls.get());
+        flushMitm(pair);
+    }
+
+    /// Feed raw TLS bytes from one side into its TLS session.
+    /// Parses records with the session facing the incoming side and hands
+    /// each fully assembled record to the mirroring handler.
+    ///
+    /// @param[in]     pair       Pair state.
+    /// @param[in]     fromClient True when bytes came from the client side.
+    /// @param[in]     data       Raw TLS bytes available.
+    /// @param[out]    consumed   Number of bytes taken by the parser.
+    /// @return false on a fatal TLS error (the pair must be closed).
+    bool relayMitmBytes(ProxyPair& pair, bool fromClient, nonstd::span<const uint8_t> data, size_t& consumed)
+    {
+        consumed = 0;
+
+        TlsSession& src = fromClient ? *pair.clientTls : *pair.serverTls;
+
+        try
+        {
+            consumed = src.readRecords(data);
+
+            src.processPendingRecords(fromClient ? 0 : 1,
+                                      [this, &pair, fromClient](int8_t sideIndex, tls::Record* record)
+                                      {
+                                          handleMitmRecord(pair, fromClient, sideIndex, record);
+                                      });
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            CSK_LOG_ERROR("proxy: MITM relay failed (%s): %s",
+                          fromClient ? "client" : "server",
+                          e.what());
+            return false;
+        }
+    }
+
+    /// Mirror one assembled TLS record onto the opposite TLS session.
+    ///
+    /// Handshake records are re-constructed (re-signed) by the opposite
+    /// session; change-cipher-spec records are re-serialized; application
+    /// data is forwarded as plaintext once both handshakes completed.
+    ///
+    /// @param[in] pair      Pair state.
+    /// @param[in] fromClient True when the record came from the client side.
+    /// @param[in] sideIndex Side index reported by the source session.
+    /// @param[in] record    Assembled record from the source session.
+    void handleMitmRecord(ProxyPair& pair, bool fromClient, int8_t sideIndex, tls::Record* record)
+    {
+        (void)sideIndex;
+
+        TlsSession& src = fromClient ? *pair.clientTls : *pair.serverTls;
+        TlsSession& dst = fromClient ? *pair.serverTls : *pair.clientTls;
+        const int8_t dstSide = fromClient ? 0 : 1;
+
+        if (record->getType() == tls::RecordType::Handshake)
+        {
+            switch (record->getHandshakeType())
+            {
+            case tls::HandshakeType::ClientHelloCode:
+            {
+                tls::ClientHello clientHello = record->getHandshake<tls::ClientHello>();
+
+                std::array<tls::ProtocolVersion, 5> versionsBuf;
+                auto policy = tls::ClientHelloPolicy::make(clientHello, src, versionsBuf);
+
+                dst.constructClientHello(policy);
+                break;
+            }
+            case tls::HandshakeType::ServerHelloCode:
+            {
+                tls::ServerHello serverHello = record->getHandshake<tls::ServerHello>();
+                auto policy = tls::ServerHelloPolicy::make(serverHello, src);
+                dst.constructServerHello(policy);
+                break;
+            }
+            case tls::HandshakeType::EncryptedExtensionsCode:
+            {
+                tls::EncryptedExtensions encryptedExtensions =
+                    record->getHandshake<tls::EncryptedExtensions>();
+
+                dst.processEncryptedExtensions(encryptedExtensions);
+
+                tls::Record* mirrored = pair.pool.acquire();
+                if (!mirrored)
+                {
+                    CSK_LOG_ERROR("proxy: MITM record pool exhausted");
+                    break;
+                }
+
+                mirrored->serializeHandshake(tls::HandshakeMessage(std::move(encryptedExtensions)), dstSide, dst);
+
+                if (!dst.addOutgoingRecord(dstSide, mirrored))
+                {
+                    CSK_LOG_ERROR("proxy: MITM outgoing records overflow");
+                    pair.pool.release(mirrored);
+                }
+                break;
+            }
+            case tls::HandshakeType::CertificateCode:
+                dst.constructCertificate(dstSide);
+                break;
+            case tls::HandshakeType::CertificateVerifyCode:
+                dst.constructCertificateVerify(dstSide);
+                break;
+            case tls::HandshakeType::ServerKeyExchangeCode:
+                dst.constructServerKeyExchange(dstSide);
+                break;
+            case tls::HandshakeType::ServerHelloDoneCode:
+                dst.constructServerHelloDone(dstSide);
+                break;
+            case tls::HandshakeType::ClientKeyExchangeCode:
+                dst.constructClientKeyExchange(dstSide);
+                break;
+            case tls::HandshakeType::FinishedCode:
+            {
+                dst.constructFinished(dstSide);
+
+                // The server's Finished completes the relay: from now on
+                // both handshakes are established and app data may flow.
+                if (!fromClient)
+                    pair.mitmHandshakeDone = true;
+                break;
+            }
+            case tls::HandshakeType::KeyUpdateCode:
+                dst.constructKeyUpdate(dstSide, false);
+                break;
+            default:
+                // NewSessionTicket and others are not relayed.
+                break;
+            }
+        }
+        else if (record->getType() == tls::RecordType::ChangeCipherSpec)
+        {
+            tls::Record* mirrored = pair.pool.acquire();
+            if (!mirrored)
+            {
+                CSK_LOG_ERROR("proxy: MITM record pool exhausted");
+                return;
+            }
+
+            mirrored->serializeChangeCipherSpec(dst.getRecordVersion());
+
+            if (!dst.addOutgoingRecord(dstSide, mirrored))
+            {
+                CSK_LOG_ERROR("proxy: MITM outgoing records overflow");
+                pair.pool.release(mirrored);
+            }
+        }
+        else if (record->getType() == tls::RecordType::ApplicationData)
+        {
+            if (!pair.mitmHandshakeDone)
+            {
+                CSK_LOG_WARNING("proxy: MITM application data before handshake completed — dropped");
+                return;
+            }
+
+            const size_t written = dst.writeApplicationData(dstSide, record->getPlaintext());
+            if (written < record->getPlaintext().size())
+            {
+                CSK_LOG_ERROR("proxy: MITM application data partially accepted (%zu of %zu)",
+                              written,
+                              record->getPlaintext().size());
+            }
+        }
+    }
+
+    /// Flush outgoing records of both MITM TLS sessions to their peers.
+    /// serverTls is only flushed once the upstream TCP is established —
+    /// until then its ClientHello stays queued in the session.
+    ///
+    /// @param[in] pair Pair state.
+    void flushMitm(ProxyPair& pair)
+    {
+        if (pair.clientTls)
+            flushMitmSide(pair, pair.downstreamKey, *pair.clientTls);
+
+        if (pair.serverTls && pair.upstreamEstablished)
+            flushMitmSide(pair, pair.upstreamKey, *pair.serverTls);
+    }
+
+    /// Flush one TLS session into its connection's transmit ring.
+    ///
+    /// @param[in] pair  Pair state (unused).
+    /// @param[in] key   Session key of the destination connection.
+    /// @param[in] tls   TLS session holding queued outgoing records.
+    void flushMitmSide(ProxyPair& pair, uint32_t key, TlsSession& tls)
+    {
+        (void)pair;
+
+        auto* dstSession = mgr_->find(key);
+        if (!dstSession)
+            return;
+
+        auto* dstConn = mgr_->template getContext<TcpConnection>(dstSession);
+        if (!dstConn || dstConn->closed || !dstConn->txRing)
+            return;
+
+        snet::probe::TcpByteWriter<SessionManagerType> writer(*tx_, dstSession);
+        const size_t flushed = tls.flush(writer);
+
+        if (flushed > 0 && tx_)
+            tx_->pump(dstSession);
     }
 
     void pumpTlsOutgoing(Session* /*session*/, ProxyContext& ctx, ProxyPair& pair, bool toClient, tls::Session* tls)
