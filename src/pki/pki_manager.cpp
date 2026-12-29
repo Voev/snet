@@ -1,7 +1,10 @@
 #include <snet/pki/pki_manager.hpp>
+
+#include <snet/crypto/rsa_asymm_key.hpp>
 #include <snet/crypto/cert_req_builder.hpp>
 #include <snet/crypto/group_params.hpp>
 #include <snet/crypto/cert_self_signed.hpp>
+#include <snet/crypto/cert_request.hpp>
 
 #include <casket/utils/action_chain.hpp>
 
@@ -118,7 +121,7 @@ CommandResult<std::string> PKIManager::handleCreatePolicy(const json::Object& pa
     {
         std::string name = params.get<std::string>("name").value();
         policyManager_->createPolicy(name);
-        return success("OK: policy '" + name + "' was created successfully");
+        return success("policy '" + name + "' was created successfully");
     }
     catch (const std::exception& e)
     {
@@ -132,7 +135,7 @@ CommandResult<std::string> PKIManager::handleRemovePolicy(const json::Object& pa
     {
         std::string name = params.get<std::string>("name").value();
         policyManager_->removePolicy(name);
-        return success("OK: policy '" + name + "' successfully removed");
+        return success("policy '" + name + "' successfully removed");
     }
     catch (const std::exception& e)
     {
@@ -164,7 +167,9 @@ CommandResult<std::string> PKIManager::handleEnablePolicy(const json::Object& pa
             {
                 policyManager_->enablePolicy(policy);
             });
-        return success("OK: policy '" + name + "' successfully enabled");
+
+        chain.execute();
+        return success("policy '" + name + "' successfully enabled");
     }
     catch (const std::exception& e)
     {
@@ -197,7 +202,7 @@ CommandResult<std::string> PKIManager::handleDisablePolicy(const json::Object& p
                 policyManager_->disablePolicy(policy);
             });
         chain.execute();
-        return success("OK: policy '" + name + "' successfully removed");
+        return success("policy '" + name + "' successfully removed");
     }
     catch (const std::exception& e)
     {
@@ -215,23 +220,11 @@ CommandResult<std::string> PKIManager::handleGenerateKey(const json::Object& par
         casket::ThrowIfTrue(policy == nullptr, "policy '{}' does not exist", name);
         casket::ThrowIfTrue(!policy->caKeyPath.empty(), "key for policy '{}' already set", name);
 
-        /// @todo: make checkExist method.
-        try
-        {
-            crypto::AsymmKey::fromStorage(KeyType::Private, policy->caKeyPath);
-            throw casket::RuntimeError("key object already exists");
-        }
-        catch (const std::exception&)
-        {
-            // fallback: key does not exist
-        }
-
-        ActionChain chain;
-
         KeyPtr key;
         std::string keyPath = storageConfig_.getCAKeyPath(name);
-        bool saveFile = params.getNested<bool>(json::Path{"props", "save_file"}).value();
+        auto saveFile = params.getNested<bool>(json::Path{"props", "save_file"}).value();
 
+        ActionChain chain;
         chain.addAction(
             [&]()
             {
@@ -259,7 +252,7 @@ CommandResult<std::string> PKIManager::handleGenerateKey(const json::Object& par
             });
 
         chain.execute();
-        return success("OK: private key successfully generated for policy '" + name + "' at: " + keyPath);
+        return success("private key successfully generated for policy '" + name + "' at: " + keyPath);
     }
     catch (const std::exception& e)
     {
@@ -278,17 +271,8 @@ CommandResult<std::string> PKIManager::handleGenerateSelfSignedCert(const json::
         casket::ThrowIfTrue(!policy->caCertPath.empty(), "certificate for policy '{}' already set", name);
 
         auto certPath = storageConfig_.getCACertPath(name);
-        try
-        {
-            crypto::Cert::fromStorage(certPath);
-            throw casket::RuntimeError("certificate object already exists");
-        }
-        catch (const std::exception&)
-        {
-            // fallback: certificate does not exist
-        }
-
         X509CertPtr selfSignedCert;
+
         casket::ActionChain chain;
         chain.addAction(
             [&]()
@@ -315,7 +299,7 @@ CommandResult<std::string> PKIManager::handleGenerateSelfSignedCert(const json::
                 policyManager_->addCertificateToPolicy(policy, certPath);
             });
         chain.execute();
-        return success("OK: self-signed certificate successfully generated for policy '" + name + "' at: " + certPath);
+        return success("self-signed certificate successfully generated for policy '" + name + "' at: " + certPath);
     }
     catch (const std::exception& e)
     {
@@ -377,7 +361,7 @@ CommandResult<std::string> PKIManager::handleResignCert(const json::Object& para
         auto ca = entities_.find(name);
         casket::ThrowIfTrue(ca == entities_.end(), "not found entity for policy '{}'", name);
 
-        /// Re-sign a new certificate from the CA linked to the policy.s
+        /// Re-sign a new certificate from the CA linked to the policy.
         auto publicKey = crypto::AsymmKey::fromBase64(KeyType::Public, base64PublicKey);
 
         auto res = ca->second->resign(publicKey, cert);
@@ -405,7 +389,7 @@ CommandResult<std::string> PKIManager::handleAddTrustedCert(const json::Object& 
 
         trustedCertManager_->insertCertificate(id, fingerprint, cert);
 
-        return success(std::string("OK: trusted certificate successfully added"));
+        return success(std::string("trusted certificate successfully added"));
     }
     catch (const std::exception& e)
     {
@@ -415,6 +399,7 @@ CommandResult<std::string> PKIManager::handleAddTrustedCert(const json::Object& 
 
 void PKIManager::registerCommands()
 {
+    // clang-format off
     dispatcher_.registerCommand("help",
                                 "Show this help",
                                 [&](const json::Value& params) -> CommandResult<std::string>
@@ -432,7 +417,10 @@ void PKIManager::registerCommands()
                                 });
 
     auto nameSchema = json::Schema::create();
-    nameSchema->add(json::TypedParamSpec<std::string>("name", "Policy name", true));
+    nameSchema->add(
+        json::TypedParamSpec<std::string>("name", "Policy name")
+            .required()
+    );
 
     dispatcher_.registerCommand(
         "info-policy",
@@ -485,15 +473,33 @@ void PKIManager::registerCommands()
         nameSchema);
 
     auto genKeySchema = json::Schema::create();
-    genKeySchema->add(json::TypedParamSpec<std::string>("name", "Policy name", true));
-    genKeySchema->add(json::TypedParamSpec<std::string>("alg", "Algorithm (rsa, ec, ed25519)", true)
-                          .withAllowedValues({"rsa", "ec", "ed25519"}));
-    genKeySchema->add(json::TypedParamSpec<json::Integer>("props.rsa_bits", "RSA key size in bits", false, 2048)
-                          .withRange<json::Integer>(1024, 8192));
-    genKeySchema->add(json::TypedParamSpec<std::string>("props.ec_curve", "EC curve name", false, "secp256r1")
-                          .withAllowedValues({"secp256r1", "secp384r1", "secp521r1", "ed25519"}));
-    genKeySchema->add(json::TypedParamSpec<bool>("props.save_file", "Output file path", true).withDefault(true));
-    genKeySchema->add(json::TypedParamSpec<std::string>("protect.password", "Password for key protection", false));
+    genKeySchema->add(
+        json::TypedParamSpec<std::string>("name", "Policy name")
+            .required()
+    );
+    genKeySchema->add(
+        json::TypedParamSpec<std::string>("alg", "Algorithm (rsa, ec, ed25519)")
+            .required()
+            .withAllowedValues({"rsa", "ec", "ed25519"})
+    );
+    genKeySchema->add(
+        json::TypedParamSpec<json::Integer>("props.rsa_bits", "RSA key size in bits")
+            .withDefault(2048)
+            .withRange<json::Integer>(1024, 8192)
+    );
+    genKeySchema->add(
+        json::TypedParamSpec<std::string>("props.ec_curve", "EC curve name")
+            .withDefault("secp256r1")
+            .withAllowedValues({"secp256r1", "secp384r1", "secp521r1", "ed25519"}
+        )
+    );
+    genKeySchema->add(
+        json::TypedParamSpec<bool>("props.save_file", "Output file path")
+            .withDefault(true)
+    );
+    genKeySchema->add(
+        json::TypedParamSpec<std::string>("protect.password", "Password for key protection")
+    );
 
     dispatcher_.registerCommand(
         "gen-key",
@@ -506,8 +512,18 @@ void PKIManager::registerCommands()
         genKeySchema);
 
     auto genSsCertSchema = json::Schema::create();
-    genSsCertSchema->add(json::TypedParamSpec<std::string>("name", "Policy name", true));
-    genSsCertSchema->add(json::TypedParamSpec<std::string>("cert_dn", "Certificate distinguished name", true));
+    genSsCertSchema->add(
+        json::TypedParamSpec<std::string>("name", "Policy name")
+            .required()
+    );
+    genSsCertSchema->add(
+        json::TypedParamSpec<std::string>("cert_dn", "Certificate distinguished name")
+            .required()
+    );
+    genSsCertSchema->add(
+        json::TypedParamSpec<json::Integer>("cert_validity", "Certificate validity period in days")
+            .required()
+    );
 
     dispatcher_.registerCommand(
         "gen-ss-cert",
@@ -520,8 +536,14 @@ void PKIManager::registerCommands()
         genSsCertSchema);
 
     auto getCsrSchema = json::Schema::create();
-    getCsrSchema->add(json::TypedParamSpec<std::string>("name", "Policy name", true));
-    getCsrSchema->add(json::TypedParamSpec<std::string>("csr_dn", "CSR distinguished name", true));
+    getCsrSchema->add(
+        json::TypedParamSpec<std::string>("name", "Policy name")
+            .required()
+    );
+    getCsrSchema->add(
+        json::TypedParamSpec<std::string>("csr_dn", "CSR distinguished name")
+            .required()
+    );
 
     dispatcher_.registerCommand(
         "get-csr",
@@ -534,10 +556,18 @@ void PKIManager::registerCommands()
         genSsCertSchema);
 
     auto getResignCertSchema = json::Schema::create();
-    getResignCertSchema->add(json::TypedParamSpec<std::string>("name", "Policy name", true));
-    getResignCertSchema->add(json::TypedParamSpec<std::string>("subj_pubkey", "Subject public key", true));
     getResignCertSchema->add(
-        json::TypedParamSpec<std::string>("origin_cert", "Origin certificate used as template", true));
+        json::TypedParamSpec<std::string>("name", "Policy name")
+            .required()
+    );
+    getResignCertSchema->add(
+        json::TypedParamSpec<std::string>("subj_pubkey", "Subject public key")
+            .required()
+    );
+    getResignCertSchema->add(
+        json::TypedParamSpec<std::string>("origin_cert", "Origin certificate used as template")
+            .required()
+    );
 
     dispatcher_.registerCommand(
         "resign-cert",
@@ -550,8 +580,14 @@ void PKIManager::registerCommands()
         getResignCertSchema);
 
     auto addTrustedCertSchema = json::Schema::create();
-    addTrustedCertSchema->add(json::TypedParamSpec<std::string>("id", "Certificate object identifier", true));
-    addTrustedCertSchema->add(json::TypedParamSpec<std::string>("body", "Certificate in Base64 encoding", true));
+    addTrustedCertSchema->add(
+        json::TypedParamSpec<std::string>("id", "Certificate object identifier")
+            .required()
+    );
+    addTrustedCertSchema->add(
+        json::TypedParamSpec<std::string>("body", "Certificate in Base64 encoding")
+            .required()
+    );
 
     dispatcher_.registerCommand(
         "add-trusted-cert",
@@ -562,6 +598,8 @@ void PKIManager::registerCommands()
             return handleAddTrustedCert(*obj);
         },
         addTrustedCertSchema);
+
+    // clang-format on
 }
 
 bool PKIManager::processCommand(casket::Context<casket::UnixSocket>& ctx)
@@ -573,27 +611,21 @@ bool PKIManager::processCommand(casket::Context<casket::UnixSocket>& ctx)
 
     if (!req.has_value())
     {
-        resp.retcode = "ERROR: " + CommandError(CommandErrorCode::InvalidArguments).codeToString();
+        resp.retcode = CommandError(CommandErrorCode::InvalidArguments).toString();
         return ctx.packThenSend<PKIManagerResponse>(resp, ec);
     }
 
     auto result = dispatcher_.execute(req.value().command, req.value().args);
-
     if (result.has_value())
     {
-        resp.retcode = result.value();
+        resp.retcode = "0";
+        resp.body = result.value();
     }
     else
     {
         const auto& err = result.error();
-        if (!err.message.empty())
-        {
-            resp.retcode = "ERROR: " + err.message;
-        }
-        else
-        {
-            resp.retcode = "ERROR: " + err.codeToString();
-        }
+        resp.retcode = err.toString();
+        resp.body = err.fullDescription();
     }
 
     return ctx.packThenSend<PKIManagerResponse>(resp, ec);

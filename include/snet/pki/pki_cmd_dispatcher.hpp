@@ -7,6 +7,9 @@
 #include <sstream>
 #include <iomanip>
 
+#include <snet/utils/to_underlying.hpp>
+
+#include <casket/utils/string.hpp>
 #include <casket/nonstd/optional.hpp>
 #include <casket/json/json.hpp>
 
@@ -54,16 +57,21 @@ struct CommandError
         return code != CommandErrorCode::None;
     }
 
-    std::string toString() const
+    std::string fullDescription() const
     {
         if (message.empty())
         {
-            return codeToString();
+            return getDescription();
         }
-        return codeToString() + ": " + message;
+        return getDescription() + ": " + message;
     }
 
-    std::string codeToString() const
+    std::string toString() const
+    {
+        return std::to_string(snet::to_underlying(code));
+    }
+
+    std::string getDescription() const
     {
         switch (code)
         {
@@ -162,7 +170,7 @@ public:
         commands_[std::move(name)] = std::move(cmd);
     }
 
-    CommandResult<std::string> execute(const std::string& name, const casket::json::Value& params)
+    CommandResult<std::string> execute(const std::string& name, casket::json::Value& params)
     {
         // Check if params contain --help or help flag
         if (params.is<std::string>())
@@ -185,8 +193,7 @@ public:
         if (cmd.schema)
         {
             std::vector<std::string> errors;
-            casket::json::Value mutableParams = params;
-            if (!cmd.schema->validate(mutableParams, errors))
+            if (!cmd.schema->validate(params, errors))
             {
                 std::string errorMsg = "Validation failed: ";
                 for (size_t i = 0; i < errors.size(); ++i)
