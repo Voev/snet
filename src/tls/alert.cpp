@@ -161,16 +161,14 @@ std::string Alert::toString() const
     return "unknown_alert_" + std::to_string(static_cast<size_t>(description()));
 }
 
-std::vector<uint8_t> Alert::serialize() const
+std::size_t Alert::serialize(nonstd::span<uint8_t> out) const
 {
-    if (isValid())
-    {
-        std::vector<uint8_t> message(2);
-        message[0] = isFatal() ? 2 : 1;
-        message[1] = static_cast<uint8_t>(description());
-        return message;
-    }
-    return std::vector<uint8_t>();
+    casket::ThrowIfFalse(isValid(), "Cannot serialize invalid alert message");
+    casket::ThrowIfTrue(out.size() < 2, "Output buffer is too small for TLS alert message");
+
+    out[0] = isFatal() ? 2 : 1;
+    out[1] = static_cast<uint8_t>(description());
+    return 2;
 }
 
 } // namespace snet::tls

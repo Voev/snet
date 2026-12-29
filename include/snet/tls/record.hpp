@@ -9,6 +9,7 @@
 #include <casket/utils/load_store.hpp>
 #include <casket/utils/exception.hpp>
 
+#include <snet/tls/alert.hpp>
 #include <snet/tls/version.hpp>
 #include <snet/tls/msgs/handshake_message.hpp>
 
@@ -178,6 +179,28 @@ public:
     /// @param[in] session Session used for record version and offsets.
     /// @return Total plaintext length.
     size_t serializeHandshake(HandshakeMessage&& handshake, int8_t sideIndex, const Session& session);
+
+    /// @brief Serialize an ApplicationData record.
+    /// @param[in] data Application data payload (plaintext).
+    /// @param[in] sideIndex Endpoint index (0 = client, 1 = server).
+    /// @param[in] session Session used for record version and offsets.
+    /// @return Total plaintext length.
+    size_t serializeApplicationData(nonstd::span<const uint8_t> data, int8_t sideIndex, const Session& session);
+
+    /// @brief Serialize an Alert record.
+    /// @param[in] alert Alert message to serialize (must be valid).
+    /// @param[in] sideIndex Endpoint index (0 = client, 1 = server).
+    /// @param[in] session Session used for record version and offsets.
+    /// @return Total plaintext length.
+    size_t serializeAlert(const Alert& alert, int8_t sideIndex, const Session& session);
+
+    /// @brief Deserialize the alert message from the record payload.
+    ///
+    /// Uses the decrypted plaintext when available, otherwise the raw
+    /// ciphertext (unencrypted read-side records).
+    ///
+    /// @return Parsed alert message.
+    Alert deserializeAlert() const;
 
     /// @brief Serialize a ChangeCipherSpec record.
     /// @param[in] version Protocol version to store in the header.

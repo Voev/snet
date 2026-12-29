@@ -186,6 +186,10 @@ void Session::preprocessRecord(const std::int8_t sideIndex, Record* record)
         }
 
         casket::ThrowIfTrue(data.size() != 2, "wrong length for alert message: {}", data.size());
+        if (data[0] == 1 || data[0] == 2)
+        {
+            peerAlert_ = Alert(data);
+        }
     }
     else if (record->getType() == RecordType::Handshake)
     {
@@ -486,7 +490,8 @@ void Session::generateMasterSecret()
 
 void Session::generateTLSv13MasterSecret()
 {
-    if (!keyInfo_.handshakeSecret.empty())
+    /// master_secret is derived from the handshake secret once, at the server Finished.
+    if (!keyInfo_.handshakeSecret.empty() && keyInfo_.masterSecret.empty())
     {
         /// Generation of master_secret.
         keyInfo_.masterSecret.resize(HashTraits::getSize(handshakeHashAlg_));
@@ -496,7 +501,9 @@ void Session::generateTLSv13MasterSecret()
 
 void Session::generateApplicationTrafficSecrets()
 {
-    if (!keyInfo_.masterSecret.empty())
+    /// Application traffic secrets are derived once, over the transcript up to the server Finished.
+    /// Recomputing them at the client Finished would use a longer transcript and produce wrong keys.
+    if (!keyInfo_.masterSecret.empty() && keyInfo_.clientAppTrafficSecret.empty())
     {
         std::array<uint8_t, EVP_MAX_MD_SIZE> buffer;
         auto transcriptHash = getTranscriptHash(buffer);
@@ -1757,6 +1764,55 @@ std::size_t Session::flush(IByteWriter& writer) noexcept
         ++n;
     }
     return n;
+}
+
+std::size_t Session::writeApplicationData(const int8_t sideIndex, nonstd::span<const uint8_t> data)
+{
+    const size_t offset = getWriteRecordOffset(sideIndex);
+    const size_t maxChunk = MAX_PLAINTEXT_SIZE - offset - 1;
+
+    size_t consumed = 0;
+    while (consumed < data.size())
+    {
+        const size_t chunk = std::min(data.size() - consumed, maxChunk);
+
+        auto record = recordPool_.acquireScoped();
+        if (!record)
+        {
+            break;
+        }
+
+        record->serializeApplicationData(data.subspan(consumed, chunk), sideIndex, *this);
+
+        if (!addOutgoingRecord(sideIndex, record.get()))
+        {
+            break;
+        }
+
+        record.release();
+        consumed += chunk;
+    }
+
+    return consumed;
+}
+
+bool Session::writeAlert(const int8_t sideIndex, const Alert& alert)
+{
+    auto record = recordPool_.acquireScoped();
+    if (!record)
+    {
+        return false;
+    }
+
+    record->serializeAlert(alert, sideIndex, *this);
+
+    if (!addOutgoingRecord(sideIndex, record.get()))
+    {
+        return false;
+    }
+
+    record.release();
+    return true;
 }
 
 } // namespace snet::tls

@@ -544,6 +544,40 @@ public:
 
     bool flushOne(IByteWriter& writer) noexcept;
 
+    /// @brief Queue application data for sending on a side.
+    ///
+    /// Splits the input into records not exceeding the TLS plaintext limit,
+    /// encrypts them when keys are available and queues them for @c flush.
+    ///
+    /// @param[in] sideIndex Side sending the data (0 for client, 1 for server).
+    /// @param[in] data Plaintext bytes to send.
+    ///
+    /// @return Number of bytes accepted (equals @c data.size() on success).
+    std::size_t writeApplicationData(const int8_t sideIndex, nonstd::span<const uint8_t> data);
+
+    /// @brief Queue an alert message for sending on a side.
+    ///
+    /// Serializes the alert into a single record, encrypts it when keys
+    /// are available and queues it for @c flush.
+    ///
+    /// @param[in] sideIndex Side sending the alert (0 for client, 1 for server).
+    /// @param[in] alert Alert message to send (must be valid).
+    ///
+    /// @return true if the record was queued, false otherwise.
+    bool writeAlert(const int8_t sideIndex, const Alert& alert);
+
+    /// @brief Get the last alert message received from the peer.
+    ///
+    /// Updated by @c processPendingRecords for every successfully parsed
+    /// alert record on either side.
+    ///
+    /// @return Last received alert; @c Alert::isValid() is false if none
+    ///         was received yet.
+    inline const Alert& getPeerAlert() const noexcept
+    {
+        return peerAlert_;
+    }
+
 private:
     /// @brief Pre-process a record before handling.
     ///
@@ -565,6 +599,7 @@ private:
     casket::RingBuffer<Record*> outgoingRecords_;       ///< Outgoing records queue.
     RecordPool::ScopedRecord deferredRecord_;           ///< Deferred outfoing record.
     RecordLayer recordLayer_;                           ///< Record layer handler.
+    Alert peerAlert_;                                   ///< Last alert received from the peer.
     std::vector<uint8_t> handshakeBuffer_;              ///< Buffer for handshake messages.
     crypto::HashCtxPtr hashCtx_;                        ///< Hash context.
     crypto::HashAlg handshakeHashAlg_ = nullptr;        ///< Hash algorithm for handshake.

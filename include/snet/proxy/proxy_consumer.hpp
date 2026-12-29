@@ -418,7 +418,7 @@ private:
             return;
 
         const uint32_t dstKey = toClient ? pair.downstreamKey : pair.upstreamKey;
-        auto* dstSession = mgr_->find(dstKey);s
+        auto* dstSession = mgr_->find(dstKey);
         if (!dstSession)
             return;
         auto* dstConn = mgr_->template getContext<TcpConnection>(dstSession);
