@@ -1,19 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Socket path and client binary — adjust as needed
-SOCKET_PATH="/home/voev/snet_pkimgr.sock"
-CLIENT="/home/voev/sources/snet/build/Debug/bin/snet_pki_client"
+# Default values
+DEFAULT_SOCKET_PATH="snet_pkimgr.sock"
+DEFAULT_CLIENT="snet_pki_client"
 
-# Check that the client binary exists and is executable
-if [ ! -x "$CLIENT" ]; then
-    echo "Client $CLIENT not found or not executable"
+# Usage function
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Options:
+  -s, --socket PATH    Path to the socket (default: $DEFAULT_SOCKET_PATH)
+  -c, --client PATH    Path to the client binary (default: $DEFAULT_CLIENT)
+  -n, --count N        Number of policies to create (default: 10)
+  -h, --help           Show this help message
+
+Environment variables:
+  SOCKET_PATH          Same as --socket
+  CLIENT               Same as --client
+  POLICY_COUNT         Same as --count
+EOF
+}
+
+# Initialize from environment variables or defaults
+SOCKET_PATH="${SOCKET_PATH:-$DEFAULT_SOCKET_PATH}"
+CLIENT="${CLIENT:-$DEFAULT_CLIENT}"
+POLICY_COUNT="${POLICY_COUNT:-10}"
+
+# Parse command-line arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -s|--socket)
+            SOCKET_PATH="$2"
+            shift 2
+            ;;
+        -c|--client)
+            CLIENT="$2"
+            shift 2
+            ;;
+        -n|--count)
+            POLICY_COUNT="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+# Validate POLICY_COUNT is a positive integer
+if ! [[ "$POLICY_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: POLICY_COUNT must be a positive integer (got: $POLICY_COUNT)" >&2
     exit 1
 fi
 
-POLICY_COUNT=10
+# Check that the client binary exists and is executable
+if [ ! -x "$CLIENT" ]; then
+    echo "Client $CLIENT not found or not executable" >&2
+    exit 1
+fi
 
-for i in $(seq 1 ${POLICY_COUNT}); do
+# Check that the socket exists
+if [ ! -S "$SOCKET_PATH" ]; then
+    echo "Warning: Socket $SOCKET_PATH not found or not a socket" >&2
+fi
+
+echo "Using socket: $SOCKET_PATH"
+echo "Using client: $CLIENT"
+echo "Policy count: $POLICY_COUNT"
+echo
+
+for i in $(seq 1 "${POLICY_COUNT}"); do
     POLICY="test_policy_${i}"
     CERT_DN="CN=${POLICY}"
 

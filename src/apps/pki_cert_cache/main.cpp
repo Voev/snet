@@ -32,7 +32,7 @@ void Setup(int numCerts)
 
     CacheConfig config;
     /// @todo: fix path
-    config.socketPath = "/home/voev/snet_pkimgr.sock";
+    config.socketPath = "snet_pkimgr.sock";
     config.workerThreads = std::min<size_t>(2, std::thread::hardware_concurrency());
     config.l2Ttl = std::chrono::seconds(60);
     config.l1Ttl = std::chrono::seconds(3600);
