@@ -2,8 +2,8 @@
 
 #include <snet/tcp/tcp_stream.hpp>
 #include <snet/tcp/tcp_transmit_handler.hpp>
+#include <snet/tls/policy/client_hello_policy.hpp>
 #include <snet/tls/session.hpp>
-#include <snet/tls/record_pool.hpp>
 
 #include <snet/probe/probe_context.hpp>
 #include <snet/probe/probe_result.hpp>
@@ -48,23 +48,19 @@ public:
 
         auto* downSession = mgr_.find(probe->downstreamKey);
         auto* proxy = downSession ? mgr_.template getContext<proxy::ProxyContext>(downSession) : nullptr;
-        if (!proxy || !proxy->pair || !proxy->pair->serverTls) {
+        if (!proxy || !proxy->pair || !proxy->pair->clientTls)
             return;
-        }
 
         CSK_LOG_DEBUG("ProbeAcceptor: s=%p, ctx=%p", downSession, proxy);
 
         try
         {
-            tls::ClientHello message;
-            utils::printHex(std::cout, proxy->bufferedClientHello, "Buffered client hello");
-
-            auto span = nonstd::span<uint8_t>(proxy->bufferedClientHello.data(), proxy->bufferedClientHello.size());
-            casket::ThrowIfError(message.deserialize(span.subspan(tls::TLS_HEADER_SIZE + tls::TLS_HANDSHAKE_HEADER_SIZE)));
-            
-
+            // Rebuild the ClientHello from the proxy's TLS session, which
+            // already parsed the client's original (including the no-SNI
+            // case: the probe then reaches the server without one and the
+            // server answers with its default certificate).
             std::array<tls::ProtocolVersion, 5> versionsBuf;
-            auto policy = tls::ClientHelloPolicy::make(message, *proxy->pair->serverTls, versionsBuf);
+            auto policy = tls::ClientHelloPolicy::make(*proxy->pair->clientTls, versionsBuf);
 
             probe->tls->constructClientHello(policy);
 

@@ -6,12 +6,15 @@
 #include <memory>
 #include <string>
 #include <cstddef>
+#include <chrono>
+#include <optional>
 
 #include <casket/types/ring_buffer.hpp>
 
 #include <snet/crypto/secure_array.hpp>
 #include <snet/crypto/signature_scheme.hpp>
 #include <snet/crypto/group_params.hpp>
+#include <snet/crypto/cert_manager.hpp>
 
 #include <snet/tls/alert.hpp>
 #include <snet/tls/secret_node_manager.hpp>
@@ -29,6 +32,7 @@
 #include <snet/tls/session_flags.hpp>
 
 #include <snet/tls/policy/client_hello_policy.hpp>
+#include <snet/tls/msgs/client_hello.hpp>
 #include <snet/tls/policy/server_hello_policy.hpp>
 
 namespace snet::tls
@@ -104,19 +108,32 @@ public:
             {
                 preprocessRecord(sideIndex, record);
 
-                recordHandler(sideIndex, record);
+                // Capture the type before the handler: the handler may relay the
+                // very same record, which rewrites and encrypts it in place.
+                const RecordType recordType = record->getType();
+                const HandshakeType handshakeType = record->getHandshakeType();
 
+                // Append the original bytes to the transcript before the handler
+                // mutates the record for the opposite session.
                 postprocessRecord(sideIndex, record);
 
-                keySchedule(sideIndex, false, record);
+                recordHandler(sideIndex, record);
+
+                keySchedule(sideIndex, false, recordType, handshakeType);
             }
             catch (const std::exception& e)
             {
-                recordPool_.release(record);
+                if (!record->isRetained())
+                {
+                    recordPool_.release(record);
+                }
                 throw;
             }
 
-            recordPool_.release(record);
+            if (!record->isRetained())
+            {
+                recordPool_.release(record);
+            }
         }
     }
 
@@ -132,12 +149,17 @@ public:
         {
             postprocessRecord(sideIndex, record);
 
+            // Capture the type before encryption: TLS 1.3 encrypt() rewrites the
+            // outer record type, which would hide the Finished trigger below.
+            const RecordType recordType = record->getType();
+            const HandshakeType handshakeType = record->getHandshakeType();
+
             if (record->mustBeEncrypted())
             {
                 encrypt(sideIndex, record);
             }
 
-            keySchedule(sideIndex, true, record);
+            keySchedule(sideIndex, true, recordType, handshakeType);
 
             return outgoingRecords_.push(record);
         }
@@ -244,12 +266,40 @@ public:
     /// @brief Sets the premaster secret for the session.
     ///
     /// @param[in] pms The premaster secret to set.
-    void setPremasterSecret(std::vector<std::uint8_t> pms);
+    void setPremasterSecret(nonstd::span<const std::uint8_t> pms);
 
     /// @brief Sets the server private key for the session.
     ///
     /// @param[in] key Server private key.
     void setServerKey(Key* key);
+
+    /// @brief Sets the client private key used to answer a Certificate Request.
+    ///
+    /// @param[in] key Client private key.
+    void setClientKey(Key* key);
+
+    /// @brief Turns peer certificate chain verification on or off.
+    ///
+    /// When enabled, @c processCertificate verifies the peer certificate
+    /// against the trust store built with @c addTrustedCertificate and throws
+    /// on failure. Disabled by default.
+    ///
+    /// @param[in] enable Verification flag.
+    void setCertificateVerification(bool enable) noexcept
+    {
+        verifyPeerCertificate_ = enable;
+    }
+
+    /// @brief Adds a trust anchor used for peer certificate verification.
+    ///
+    /// @param[in] cert Trusted certificate (ownership is not taken).
+    void addTrustedCertificate(X509Cert* cert);
+
+    /// @brief Checks whether peer certificate verification is enabled.
+    inline bool isCertificateVerificationEnabled() const noexcept
+    {
+        return verifyPeerCertificate_;
+    }
 
     /// @brief Process a Client Hello message.
     ///
@@ -261,15 +311,83 @@ public:
     /// @param[in] serverHello The Server Hello message.
     void processServerHello(const ServerHello& serverHello);
 
+    /// @brief Process a HelloRetryRequest message (TLS 1.3).
+    ///
+    /// A HelloRetryRequest has the Server Hello structure and is identified
+    /// by its dedicated random value. It adopts the cipher suite and version
+    /// chosen by the server, records the key_share group the server selected
+    /// and restarts the handshake transcript per RFC 8446 §4.4.1: the
+    /// transcript becomes a synthetic message_hash message carrying the hash
+    /// of the initial ClientHello, followed by the HelloRetryRequest itself.
+    ///
+    /// On the client side the updated ClientHello is emitted by
+    /// constructClientHello(), which uses the recorded group. On the server
+    /// side (a MITM relaying a HelloRetryRequest to the original client)
+    /// calling this method keeps the transcript in sync with the peer.
+    ///
+    /// @param[in] serverHello The HelloRetryRequest parsed as a Server Hello.
+    /// @param[in] hrrMessage  Full wire HelloRetryRequest message
+    ///                        (handshake header + body).
+    void processHelloRetryRequest(const ServerHello& serverHello, nonstd::span<const uint8_t> hrrMessage);
+
+    /// @brief True while a HelloRetryRequest is pending.
+    ///
+    /// True after a HelloRetryRequest was processed until the updated
+    /// Client Hello is sent (client side) or received (server side).
+    inline bool isHelloRetryRequestPending() const noexcept
+    {
+        return helloRetryRequest_;
+    }
+
+    /// @brief Key share group selected by the server's HelloRetryRequest.
+    inline crypto::GroupParams getHelloRetryRequestGroup() const noexcept
+    {
+        return hrrGroup_;
+    }
+
     /// @brief Process an Encrypted Extensions message.
     ///
     /// @param[in] encryptedExtensions The Encrypted Extensions message.
     void processEncryptedExtensions(const EncryptedExtensions& encryptedExtensions);
 
+    /// @brief Owned copy of the last received New Session Ticket message.
+    ///
+    /// All fields are deep copies of the wire message, so the data stays
+    /// valid after the record buffer that carried it is recycled.
+    struct ReceivedSessionTicket
+    {
+        ProtocolVersion version{};             ///< Wire format the ticket arrived in.
+        std::uint32_t ticketLifetime{0};       ///< Ticket lifetime hint, seconds.
+        std::uint32_t ticketAgeAdd{0};         ///< TLS 1.3 ticket age obfuscator.
+        std::vector<std::uint8_t> ticketNonce; ///< TLS 1.3 nonce.
+        std::vector<std::uint8_t> ticket;      ///< Opaque ticket (PSK identity in TLS 1.3).
+        std::vector<std::uint8_t> extsData;    ///< Raw TLS 1.3 ticket extensions.
+        std::chrono::steady_clock::time_point receivedAt{}; ///< Reception instant.
+    };
+
     /// @brief Process a New Session Ticket message.
+    ///
+    /// Keeps an owned copy of the ticket; a later message replaces the
+    /// previous one (TLS 1.3 servers may issue several tickets).
     ///
     /// @param[in] sessionTicket The New Session Ticket message.
     void processNewSessionTicket(const NewSessionTicket& sessionTicket);
+
+    /// @brief Last received New Session Ticket.
+    ///
+    /// @return Pointer to the stored ticket, or @c nullptr when no
+    ///         New Session Ticket was received yet.
+    inline const ReceivedSessionTicket* getReceivedTicket() const noexcept
+    {
+        return receivedTicket_ ? &*receivedTicket_ : nullptr;
+    }
+
+    /// @brief Number of New Session Ticket messages received so far.
+    inline std::size_t getReceivedTicketCount() const noexcept
+    {
+        return sessionTicketCount_;
+    }
+
 
     /// @brief Process a Certificate message.
     ///
@@ -277,11 +395,44 @@ public:
     /// @param[in] certificate The Certificate message.
     void processCertificate(const int8_t sideIndex, const Certificate& certificate);
 
+    /// @brief Owned copy of a received Certificate Request message.
+    ///
+    /// All fields are deep copies of the wire message, so the data stays
+    /// valid after the record buffer that carried it is recycled.
+    struct ReceivedCertificateRequest
+    {
+        ProtocolVersion version{};             ///< Wire format the request arrived in.
+        std::vector<std::uint8_t> context;     ///< TLS 1.3 certificate_request_context.
+        std::vector<std::uint8_t> certTypes;   ///< TLS 1.0/1.2 certificate_types.
+        std::vector<std::uint8_t> sigAlgs;     ///< TLS 1.2 supported_signature_algorithms.
+        std::vector<std::uint8_t> authorities; ///< TLS 1.0/1.2 certificate_authorities.
+        std::vector<std::uint8_t> extsData;    ///< TLS 1.3 request extensions.
+    };
+
     /// @brief Process a Certificate Request message.
+    ///
+    /// Keeps an owned copy of the request; the client side answers it with
+    /// @c constructCertificate / @c constructCertificateVerify once a client
+    /// certificate and key are provided via @c setCertificate / @c setClientKey.
     ///
     /// @param[in] sideIndex Side index (0 for client, 1 for server).
     /// @param[in] certRequest The Certificate Request message.
     void processCertificateRequest(const int8_t sideIndex, const CertificateRequest& certRequest);
+
+    /// @brief Last received Certificate Request.
+    ///
+    /// @return Pointer to the stored request, or @c nullptr when none was
+    ///         received yet.
+    inline const ReceivedCertificateRequest* getCertificateRequest() const noexcept
+    {
+        return receivedCertRequest_ ? &*receivedCertRequest_ : nullptr;
+    }
+
+    /// @brief True when the peer asked for a client certificate.
+    inline bool isCertificateRequested() const noexcept
+    {
+        return receivedCertRequest_.has_value();
+    }
 
     /// @brief Process a Certificate Verify message.
     ///
@@ -427,6 +578,30 @@ public:
         return clientExtensions_;
     }
 
+    /// @brief Get the legacy protocol version offered by the client.
+    ///
+    /// Valid after a ClientHello was processed.
+    ProtocolVersion getClientVersion() const noexcept
+    {
+        return clientHelloVersion_;
+    }
+
+    /// @brief Get the cipher suites offered by the client (owned copy).
+    ///
+    /// Valid after a ClientHello was processed.
+    const CipherSuiteList<ClientHello::kMaxSuites>& getClientSuites() const noexcept
+    {
+        return clientSuites_;
+    }
+
+    /// @brief Get the session ID offered by the client (owned copy).
+    ///
+    /// Valid after a ClientHello was processed.
+    nonstd::span<const uint8_t> getClientSessionId() const noexcept
+    {
+        return {clientSessionId_.data(), clientSessionIdLen_};
+    }
+
     /// @brief Get server extensions.
     ///
     /// @return Const reference to server extensions.
@@ -497,8 +672,9 @@ public:
     ///
     /// @param[in] sideIndex Side index (0 for client, 1 for server).
     /// @param[in] encrypt True if encrypting, false if decrypting.
-    /// @param[in] record Record that triggered the update.
-    void keySchedule(const int8_t sideIndex, bool encrypt, Record* record);
+    /// @param[in] recordType Record type captured before (de)serialization.
+    /// @param[in] handshakeType Handshake type captured before (de)serialization.
+    void keySchedule(const int8_t sideIndex, bool encrypt, RecordType recordType, HandshakeType handshakeType);
 
     /// @brief Set certificate for a side.
     ///
@@ -555,6 +731,23 @@ public:
     /// @return Number of bytes accepted (equals @c data.size() on success).
     std::size_t writeApplicationData(const int8_t sideIndex, nonstd::span<const uint8_t> data);
 
+    /// @brief Re-encrypt an already decrypted record for this session side
+    ///        and queue it for @c flush without copying the payload into a
+    ///        fresh record.
+    ///
+    /// The record is retagged in place (@c Record::retagApplicationData),
+    /// retained (@c Record::retain) so the source session's
+    /// @c processPendingRecords skips releasing it, and released back to
+    /// the shared pool once @c flush writes it out.
+    ///
+    /// @param[in] record Decrypted application-data record from the peer
+    ///                   side of the same pool.
+    /// @param[in] sideIndex Side of this session that sends the data.
+    ///
+    /// @throws std::exception when the record does not fit or the outgoing
+    ///                        queue is full.
+    void relayApplicationData(Record& record, const int8_t sideIndex);
+
     /// @brief Queue an alert message for sending on a side.
     ///
     /// Serializes the alert into a single record, encrypts it when keys
@@ -579,6 +772,19 @@ public:
     }
 
 private:
+    /// @brief Verify the peer certificate of @p sideIndex against the trust store.
+    ///
+    /// @throws on verification failure or missing configuration.
+    void verifyPeerCertificate(const int8_t sideIndex);
+
+    /// @brief Append handshake bytes to the transcript buffer.
+    ///
+    /// Reserves a one-shot capacity on first use so a full handshake does
+    /// not repeatedly reallocate the transcript.
+    ///
+    /// @param[in] data Handshake message bytes to append.
+    void appendTranscript(nonstd::span<const uint8_t> data);
+
     /// @brief Pre-process a record before handling.
     ///
     /// @param[in] sideIndex Side index (0 for client, 1 for server).
@@ -611,19 +817,34 @@ private:
     crypto::X509CertPtr clientCert_;                    ///< Client certificate.
     crypto::X509CertPtr serverCert_;                    ///< Server certificate.
     crypto::KeyPtr serverKey_;                          ///< Server private key.
+    crypto::KeyPtr clientKey_;                          ///< Client private key (for client auth).
     crypto::GroupParams sharedGroupParams_;             ///< Shared group parameters.
+    crypto::GroupParams hrrGroup_{};                    ///< Key share group selected by HelloRetryRequest.
+    bool helloRetryRequest_{false};                     ///< HelloRetryRequest processed, updated ClientHello pending.
     crypto::KeyPtr ephemeralPrivateKey_;                ///< Ephemeral private key.
     crypto::KeyPtr peerPublicKey_;                      ///< Peer's public key.
+    std::vector<uint8_t> dhPrime_;                      ///< DH prime sent by server (TLS 1.2 DHE).
+    std::vector<uint8_t> dhGenerator_;                  ///< DH generator sent by server (TLS 1.2 DHE).
     MetaInfo metaInfo_;                                 ///< Session metadata.
     std::vector<uint8_t> PMS_;                          ///< Pre-master secret.
     SecretNode keyInfo_;                                ///< Key information.
     std::array<uint8_t, TLS_RANDOM_SIZE> clientRandom_; ///< Client random value.
     std::array<uint8_t, TLS_RANDOM_SIZE> serverRandom_; ///< Server random value.
     Extensions clientExtensions_;                       ///< Client extensions.
+    ProtocolVersion clientHelloVersion_{};              ///< Legacy version from the processed ClientHello.
+    CipherSuiteList<ClientHello::kMaxSuites> clientSuites_; ///< Cipher suites from the processed ClientHello.
+    std::array<uint8_t, 32> clientSessionId_{};         ///< Session ID from the processed ClientHello.
+    std::size_t clientSessionIdLen_{0};                 ///< Session ID length from the processed ClientHello.
     Extensions serverExtensions_;                       ///< Server extensions.
     Extensions serverEncExtensions_;                    ///< Encrypted extensions.
     SequenceNumbers seqnum_;                            ///< Sequence numbers.
     SessionFlags flags_;                                ///< Session flags.
+    std::optional<ReceivedSessionTicket> receivedTicket_; ///< Last New Session Ticket.
+    std::size_t sessionTicketCount_{0};                 ///< New Session Tickets received.
+    std::optional<ReceivedCertificateRequest> receivedCertRequest_; ///< Last Certificate Request.
+    std::optional<crypto::CertManager> trustStore_;     ///< Trust anchors for verification.
+    bool verifyPeerCertificate_{false};                 ///< Chain verification flag.
+    std::vector<crypto::X509CertPtr> peerChain_;        ///< Owned peer intermediates.
 };
 
 } // namespace snet::tls

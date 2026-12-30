@@ -99,6 +99,11 @@ void Settings::setSecurityLevel(SecurityLevel level) noexcept
     SSL_CTX_set_security_level(ctx_, static_cast<int>(level));
 }
 
+void ServerSettings::setDhAuto(bool enable)
+{
+    crypto::ThrowIfFalse(0 < SSL_CTX_set_dh_auto(ctx_, enable ? 1 : 0));
+}
+
 Connection Settings::createConnection() const
 {
     return Connection(SSL_new(ctx_));

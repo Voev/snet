@@ -88,7 +88,7 @@ public:
 
     Connection createConnection() const;
 
-private:
+protected:
     SslCtxPtr ctx_;
 };
 
@@ -132,6 +132,11 @@ public:
     {
         return Side::Server;
     }
+
+    /// @brief Enables built-in Diffie-Hellman parameters so that DHE cipher
+    /// suites can be negotiated without an explicit DH parameter file.
+    /// @param enable Whether automatic DH parameter selection should be enabled.
+    void setDhAuto(bool enable);
 };
 
 } // namespace snet::tls

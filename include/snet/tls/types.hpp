@@ -48,6 +48,13 @@ enum SizeLimits : size_t
     MAX_AEAD_EXPANSION_SIZE_TLS13 = 255,
     MAX_CIPHERTEXT_SIZE_TLS13 = MAX_PLAINTEXT_SIZE + MAX_AEAD_EXPANSION_SIZE_TLS13 + 1,
     MAX_CIPHERTEXT_SIZE = MAX_CIPHERTEXT_SIZE_TLS13,
+    MAX_SIGNATURE_SIZE = 1024,
+    MAX_DERIVED_SECRET_SIZE = 512,
+    /// @brief Largest RFC 7919 DH parameter (ffdhe8192: 8192 bits).
+    MAX_DH_PARAM_SIZE = 1024,
+    /// @brief Largest ServerKeyExchange DH params serialization:
+    /// curve_type + {p|g|Ys} each as 2-byte length + MAX_DH_PARAM_SIZE.
+    MAX_SKX_PARAMS_SIZE = 1 + 3 * (MAX_DH_PARAM_SIZE + 2),
 };
 
 /// @brief Enum representing the handshake type.

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <vector>
 #include <snet/crypto/pointers.hpp>
+#include <casket/nonstd/span.hpp>
 #include <casket/nonstd/string_view.hpp>
 
 namespace snet::crypto
@@ -119,7 +120,25 @@ public:
 
     static crypto::KeyPtr generateKeyByParams(Key* params);
 
-    static std::vector<uint8_t> deriveSecret(Key* privateKey, Key* publicKey, bool isTLSv3);
+    /// @brief Build a DH parameters-only key from explicit prime/generator bytes.
+    ///
+    /// Used for TLS 1.2 ServerKeyExchange where the peer sends explicit
+    /// (p, g) on the wire (RFC 5246 §7.4.3).
+    static crypto::KeyPtr generateDhParams(nonstd::span<const uint8_t> prime,
+                                           nonstd::span<const uint8_t> generator);
+
+
+    /// @brief Derive a shared secret from a private/peer key pair.
+    ///
+    /// Writes the secret into the caller-provided buffer (no heap
+    /// allocation on the handshake hot path).
+    ///
+    /// @param[in] privateKey Local private key.
+    /// @param[in] publicKey Peer public key.
+    /// @param[in] isTLSv3 Apply TLS 1.3 DH padding for DH groups.
+    /// @param[out] out Destination buffer; must be large enough.
+    /// @return Number of bytes written.
+    static size_t deriveSecret(Key* privateKey, Key* publicKey, bool isTLSv3, nonstd::span<uint8_t> out);
 
 private:
     Code code_;

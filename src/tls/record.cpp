@@ -43,6 +43,7 @@ void Record::reset() noexcept
     dataStartOffset_ = 0;
     handshake_ = HandshakeMessage{};
     state_ = State::Empty;
+    retained_ = false;
 }
 
 void Record::deserializeHeader(nonstd::span<const uint8_t> data)
@@ -185,6 +186,26 @@ size_t Record::serializeChangeCipherSpec(const ProtocolVersion& version)
     currentLength_ = 1;
     state_ = State::Writing;
     return 1;
+}
+
+size_t Record::retagApplicationData(const size_t writeOffset, const int8_t sideIndex, const Session& session)
+{
+    const size_t payloadLength = plaintext_.size();
+    casket::ThrowIfTrue(writeOffset + payloadLength > plaintextBuffer_.size(),
+                        "Relayed application data does not fit into plaintext buffer");
+
+    auto* base = plaintextBuffer_.data();
+    if (plaintext_.data() != base + writeOffset)
+        std::memmove(base + writeOffset, plaintext_.data(), payloadLength);
+
+    dataStartOffset_ = writeOffset;
+    expectedLength_ = writeOffset + payloadLength;
+    version_ = session.getRecordVersion();
+    type_ = RecordType::ApplicationData;
+    plaintext_ = {base, expectedLength_};
+    currentLength_ = expectedLength_;
+    state_ = session.canDecrypt(sideIndex) ? State::Encrypting : State::Writing;
+    return expectedLength_;
 }
 
 size_t Record::serializeApplicationData(nonstd::span<const uint8_t> data, const int8_t sideIndex, const Session& session)

@@ -3,6 +3,7 @@
 
 #pragma once
 #include <string>
+#include <cstdint>
 #include <casket/nonstd/span.hpp>
 
 namespace snet::tls

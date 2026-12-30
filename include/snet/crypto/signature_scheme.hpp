@@ -99,6 +99,14 @@ public:
 
     bool isSuitableFor(const Key* key)
     {
+        // rsa_pss_rsae_* schemes are defined for plain rsaEncryption keys even
+        // though signing them requires PSS parameters, so getKeyAlgorithm()
+        // reporting RSA-PSS must not be used for the key type check here.
+        if (code_ >= Code::RSA_PSS_RSAE_SHA256 && code_ <= Code::RSA_PSS_RSAE_SHA512)
+        {
+            return crypto::AsymmKey::isAlgorithm(key, SN_rsa);
+        }
+
         auto keyAlg = getKeyAlgorithm();
         return crypto::AsymmKey::isAlgorithm(key, OBJ_nid2sn(keyAlg));
     }

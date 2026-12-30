@@ -35,6 +35,12 @@ public:
 
     static void setEncodedPublicKey(Key* key, nonstd::span<const uint8_t> value);
 
+    /// @brief Big-endian prime modulus (p) of a DH key, without leading zeros.
+    static std::vector<uint8_t> getDhPrime(Key* key);
+
+    /// @brief Big-endian generator (g) of a DH key, without leading zeros.
+    static std::vector<uint8_t> getDhGenerator(Key* key);
+
     static KeyPtr fromBase64(KeyType keyType, nonstd::string_view base64)
     {
         auto bio = BioTraits::createMemoryReader(base64);

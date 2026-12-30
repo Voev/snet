@@ -139,6 +139,36 @@ public:
     /// @brief Reset the record to State::Empty and clear all buffers.
     void reset() noexcept;
 
+    /// @brief Re-tag an already decrypted record as application data for
+    ///        the opposite session without copying the payload.
+    ///
+    /// The current plaintext content is moved (only when the write-side
+    /// offset differs from the decrypted payload position) to
+    /// @c plaintextBuffer_ + @p writeOffset and the record fields are
+    /// re-initialized for sending, mirroring @c serializeApplicationData
+    /// but without a payload copy.
+    ///
+    /// @param[in] writeOffset Write-side AEAD prefix length.
+    /// @param[in] sideIndex Destination session endpoint index.
+    /// @param[in] session Destination session used for version and offsets.
+    /// @return Total plaintext length (including @c dataStartOffset_).
+    size_t retagApplicationData(size_t writeOffset, int8_t sideIndex, const Session& session);
+
+    /// @brief Mark the record as owned elsewhere (e.g. queued into another
+    ///        session's outgoing queue) so @c processPendingRecords skips
+    ///        returning it to the pool.
+    void retain() noexcept
+    {
+        retained_ = true;
+    }
+
+    /// @brief Check whether the record was retained by a handler.
+    /// @return True when pool release must be skipped.
+    bool isRetained() const noexcept
+    {
+        return retained_;
+    }
+
     /// @brief Initialize the plaintext buffer by copying input data.
     /// @param[in] plaintext Source bytes to copy into the plaintext buffer.
     /// @return Total plaintext length (including @c dataStartOffset_).
@@ -300,6 +330,7 @@ private:
     nonstd::span<const std::uint8_t> ciphertext_;               ///< Ciphertext view (may alias external buffer).
     nonstd::span<std::uint8_t> plaintext_;                      ///< Plaintext view.
     State state_;                                               ///< Lifecycle state.
+    bool retained_ = false;                                     ///< Skip pool release when queued elsewhere.
 };
 
 } // namespace snet::tls

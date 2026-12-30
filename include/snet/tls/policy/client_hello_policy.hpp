@@ -13,7 +13,6 @@ namespace snet::tls
 {
 
 class Session;
-struct ClientHello;
 
 struct ClientHelloPolicy final
 {
@@ -31,7 +30,11 @@ struct ClientHelloPolicy final
     bool useSessionTicket = false;
     bool useRenegotiationInfo = false;
 
-    static ClientHelloPolicy make(const ClientHello& src, const Session& processedOn,
+    /// Build a policy from a Session that has already processed a ClientHello
+    /// (via readRecords()/processPendingRecords()). All data is read from the
+    /// session's owned snapshot (suites, session ID, parsed extensions), so the
+    /// returned policy stays valid as long as the session does.
+    static ClientHelloPolicy make(const Session& processedOn,
                                   nonstd::span<ProtocolVersion> versionsBuf) noexcept;
 };
 

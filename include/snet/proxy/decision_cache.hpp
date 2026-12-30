@@ -7,6 +7,8 @@
 #include <string>
 #include <unordered_map>
 
+#include <snet/crypto/pointers.hpp>
+
 #include "proxy_types.hpp"
 
 namespace snet::proxy
@@ -17,8 +19,17 @@ class DecisionCache
 public:
     struct Config
     {
-        std::chrono::seconds ttl{300};
+        std::chrono::milliseconds ttl{std::chrono::seconds(300)};
         size_t maxEntries{100000};
+    };
+
+    /// A cached verdict together with the certificate chain it was based on.
+    /// The chain is owned by the cache; the raw view is valid as long as
+    /// the entry lives (or is kept alive by a concurrent store caller).
+    struct CachedDecision
+    {
+        InspectionDecision decision{InspectionDecision::Bypass};
+        const CertStack* chain{nullptr};
     };
 
     DecisionCache()
@@ -31,7 +42,7 @@ public:
     {
     }
 
-    std::optional<InspectionDecision> lookup(const std::string& sni) const
+    std::optional<CachedDecision> lookup(const std::string& sni) const
     {
         const auto now = std::chrono::steady_clock::now();
 
@@ -41,10 +52,10 @@ public:
             return std::nullopt;
         if (it->second.expires < now)
             return std::nullopt;
-        return it->second.decision;
+        return CachedDecision{it->second.decision, it->second.chain.get()};
     }
 
-    void store(const std::string& sni, InspectionDecision d)
+    void store(const std::string& sni, InspectionDecision d, crypto::CertStack1Ptr chain = nullptr)
     {
         std::unique_lock lock(mtx_);
 
@@ -53,7 +64,7 @@ public:
             map_.clear();
         }
 
-        map_[std::string(sni)] = Entry{d, std::chrono::steady_clock::now() + cfg_.ttl};
+        map_[std::string(sni)] = Entry{d, std::move(chain), std::chrono::steady_clock::now() + cfg_.ttl};
     }
 
     void clear()
@@ -72,6 +83,7 @@ private:
     struct Entry
     {
         InspectionDecision decision;
+        crypto::CertStack1Ptr chain;
         std::chrono::steady_clock::time_point expires;
     };
 

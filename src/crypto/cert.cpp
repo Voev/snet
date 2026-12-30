@@ -85,6 +85,24 @@ X509NamePtr Cert::subjectName(X509Cert* cert)
     return result;
 }
 
+CertStack1Ptr Cert::cloneStack(const CertStack* src)
+{
+    if (!src)
+        return nullptr;
+
+    auto stack = CertStack1Ptr(sk_X509_new_null());
+    crypto::ThrowIfTrue(stack == nullptr);
+
+    for (int i = 0; i < sk_X509_num(src); ++i)
+    {
+        auto* cert = sk_X509_value(const_cast<CertStack*>(src), i);
+        crypto::ThrowIfFalse(X509_up_ref(cert));
+        crypto::ThrowIfTrue(sk_X509_push(stack.get(), cert) <= 0);
+    }
+
+    return stack;
+}
+
 X509NamePtr Cert::issuerName(X509Cert* cert)
 {
     auto name = X509_get_issuer_name(cert);

@@ -1,8 +1,5 @@
 #pragma once
 
-#include <vector>
-
-#include <snet/crypto/cert.hpp>
 #include <snet/layers/packet_status.hpp>
 
 namespace snet::proxy
@@ -25,9 +22,6 @@ enum class PairPhase
     Mitm,    ///< Mitm decided; TLS termination active.
     Closed,  ///< Pair is closed.
 };
-
-/// Ordered chain of X.509 certificates.
-using CertificateChain = std::vector<snet::crypto::X509CertPtr>;
 
 /// Map a pair phase to the packet verdict the driver must apply.
 ///
@@ -59,9 +53,9 @@ using CertificateChain = std::vector<snet::crypto::X509CertPtr>;
     case PairPhase::Probing:
     {
         // During probe the packet must NOT be re-injected by the driver:
-        // the consumer already holds the bytes in pair.bufferedClientHello
-        // and will re-emit them via pushToUpstream once a decision is made.
-        // Emitting via bridge would cause a double-send to the server.
+        // the bytes stay unconsumed in the connection rxRing and are
+        // drained by the consumer once a decision is made. Emitting via
+        // bridge would cause a double-send to the server.
         return PacketStatus::drop(PacketReason::Probing);
     }
     case PairPhase::Splice:
