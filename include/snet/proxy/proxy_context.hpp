@@ -13,10 +13,14 @@ struct ProxyContext
 
     ProxyPairPtr pair;
 
-    std::vector<uint8_t> bufferedClientHello;
+    /// Bytes already fed to pair.clientTls while parsing the ClientHello.
+    /// The bytes themselves stay in the receive ring (never consumed);
+    /// this counter only prevents feeding them to the TLS session twice.
+    size_t tlsFedBytes{0};
 
     bool isDownstream{false};
     bool isUpstream{false};
+    bool clientHelloParsed{false};
 
     uint32_t downstreamKey{0};
     uint32_t upstreamKey{0};

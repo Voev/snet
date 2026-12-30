@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include <casket/nonstd/span.hpp>
@@ -64,14 +66,19 @@ public:
         if (output.size_bytes() < 1 + bytes)
             return kSerializationFailed;
 
-        output[0] = static_cast<std::uint8_t>(bytes);
-        std::size_t i = 1;
-        for (const auto& v : versions_)
+        // Build the body in a bounded stack buffer and copy it out in one memcpy:
+        // GCC -O3 vectorizes direct byte loops into wide stores and then cannot
+        // prove the output bounds (-Wstringop-overflow false positive).
+        std::array<uint8_t, 254> body{};
+        for (std::size_t k = 0; k < n; ++k)
         {
-            output[i++] = v.majorVersion();
-            output[i++] = v.minorVersion();
+            body[2 * k] = versions_[k].majorVersion();
+            body[2 * k + 1] = versions_[k].minorVersion();
         }
-        return i;
+
+        output[0] = static_cast<std::uint8_t>(bytes);
+        std::memcpy(output.data() + 1, body.data(), bytes);
+        return 1 + bytes;
     }
 
     SupportedVersions() noexcept = default;

@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include <snet/crypto/pointers.hpp>
+
 #include <snet/layers/l3/ip_address.hpp>
 #include <snet/tls/record_pool.hpp>
 #include <snet/tls/session.hpp>
@@ -34,11 +36,16 @@ struct ProxyPair
     std::string        clientSni;
     InspectionDecision decision{InspectionDecision::Bypass};
 
-    snet::tls::RecordPool pool{64};
+    snet::tls::RecordPool pool{16};
 
     std::unique_ptr<snet::tls::Session> clientTls;
     std::unique_ptr<snet::tls::Session> serverTls;
 
+    Key* forgedKey{nullptr};                       ///< MITM leaf key — owned by the consumer, non-owning view.
+    snet::crypto::X509CertPtr forgedCert;        ///< Forged leaf — up-refed handle into the PKI cert cache.
+
+    bool mitmHandshakeDone{false};         ///< Both TLS handshakes relayed to completion.
+    bool tlsCloseRequested{false};         ///< close_notify/fatal alert mirrored — pair must close.
     bool downstreamEstablished{false};
     bool upstreamEstablished{false};
     bool downstreamClosed{false};

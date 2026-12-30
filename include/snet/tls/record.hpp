@@ -9,6 +9,7 @@
 #include <casket/utils/load_store.hpp>
 #include <casket/utils/exception.hpp>
 
+#include <snet/tls/alert.hpp>
 #include <snet/tls/version.hpp>
 #include <snet/tls/msgs/handshake_message.hpp>
 
@@ -138,6 +139,36 @@ public:
     /// @brief Reset the record to State::Empty and clear all buffers.
     void reset() noexcept;
 
+    /// @brief Re-tag an already decrypted record as application data for
+    ///        the opposite session without copying the payload.
+    ///
+    /// The current plaintext content is moved (only when the write-side
+    /// offset differs from the decrypted payload position) to
+    /// @c plaintextBuffer_ + @p writeOffset and the record fields are
+    /// re-initialized for sending, mirroring @c serializeApplicationData
+    /// but without a payload copy.
+    ///
+    /// @param[in] writeOffset Write-side AEAD prefix length.
+    /// @param[in] sideIndex Destination session endpoint index.
+    /// @param[in] session Destination session used for version and offsets.
+    /// @return Total plaintext length (including @c dataStartOffset_).
+    size_t retagApplicationData(size_t writeOffset, int8_t sideIndex, const Session& session);
+
+    /// @brief Mark the record as owned elsewhere (e.g. queued into another
+    ///        session's outgoing queue) so @c processPendingRecords skips
+    ///        returning it to the pool.
+    void retain() noexcept
+    {
+        retained_ = true;
+    }
+
+    /// @brief Check whether the record was retained by a handler.
+    /// @return True when pool release must be skipped.
+    bool isRetained() const noexcept
+    {
+        return retained_;
+    }
+
     /// @brief Initialize the plaintext buffer by copying input data.
     /// @param[in] plaintext Source bytes to copy into the plaintext buffer.
     /// @return Total plaintext length (including @c dataStartOffset_).
@@ -178,6 +209,28 @@ public:
     /// @param[in] session Session used for record version and offsets.
     /// @return Total plaintext length.
     size_t serializeHandshake(HandshakeMessage&& handshake, int8_t sideIndex, const Session& session);
+
+    /// @brief Serialize an ApplicationData record.
+    /// @param[in] data Application data payload (plaintext).
+    /// @param[in] sideIndex Endpoint index (0 = client, 1 = server).
+    /// @param[in] session Session used for record version and offsets.
+    /// @return Total plaintext length.
+    size_t serializeApplicationData(nonstd::span<const uint8_t> data, int8_t sideIndex, const Session& session);
+
+    /// @brief Serialize an Alert record.
+    /// @param[in] alert Alert message to serialize (must be valid).
+    /// @param[in] sideIndex Endpoint index (0 = client, 1 = server).
+    /// @param[in] session Session used for record version and offsets.
+    /// @return Total plaintext length.
+    size_t serializeAlert(const Alert& alert, int8_t sideIndex, const Session& session);
+
+    /// @brief Deserialize the alert message from the record payload.
+    ///
+    /// Uses the decrypted plaintext when available, otherwise the raw
+    /// ciphertext (unencrypted read-side records).
+    ///
+    /// @return Parsed alert message.
+    Alert deserializeAlert() const;
 
     /// @brief Serialize a ChangeCipherSpec record.
     /// @param[in] version Protocol version to store in the header.
@@ -277,6 +330,7 @@ private:
     nonstd::span<const std::uint8_t> ciphertext_;               ///< Ciphertext view (may alias external buffer).
     nonstd::span<std::uint8_t> plaintext_;                      ///< Plaintext view.
     State state_;                                               ///< Lifecycle state.
+    bool retained_ = false;                                     ///< Skip pool release when queued elsewhere.
 };
 
 } // namespace snet::tls

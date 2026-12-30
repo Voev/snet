@@ -9,6 +9,7 @@
 #include <snet/tcp/tcp_transmit_handler.hpp>
 
 #include <snet/proxy/proxy_context.hpp>
+#include <snet/probe/tcp_byte_writer.hpp>
 
 #include <casket/log/log.hpp>
 
@@ -59,7 +60,35 @@ public:
 
         if (ctx->pair)
         {
-            CSK_LOG_WARNING("Acceptor: pair created");
+            // Upstream connection established (its context already carries
+            // the pair created by openUpstream).
+            auto& pair = *ctx->pair;
+
+            if (ctx->isUpstream)
+            {
+                pair.upstreamEstablished = true;
+
+                // In Mitm phase the TLS ClientHello to the real server was
+                // already constructed into serverTls — emit it now.
+                if (pair.phase == PairPhase::Mitm && pair.serverTls && tx_)
+                {
+                    try
+                    {
+                        snet::probe::TcpByteWriter<SessionManagerType> writer(*tx_, downstream);
+                        const std::size_t flushed = pair.serverTls->flush(writer);
+                        if (flushed == 0)
+                            CSK_LOG_WARNING("Acceptor: upstream ClientHello flush deferred (uk=%x)", pair.upstreamKey);
+                        else
+                            tx_->pump(downstream);
+                    }
+                    catch (const std::exception& e)
+                    {
+                        CSK_LOG_ERROR("Acceptor: upstream ClientHello flush failed: %s", e.what());
+                    }
+                }
+            }
+
+            CSK_LOG_DEBUG("Acceptor: pair created");
             return;
         }
 

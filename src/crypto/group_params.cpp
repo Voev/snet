@@ -1,5 +1,12 @@
 #include <unordered_map>
 #include <openssl/evp.h>
+#include <openssl/bn.h>
+#include <openssl/dh.h>
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+#include <openssl/core_names.h>
+#include <openssl/param_build.h>
+#include <openssl/params.h>
+#endif
 
 #include <casket/utils/exception.hpp>
 
@@ -156,6 +163,16 @@ KeyPtr GroupParams::generateParams(const GroupParams groupParams)
         ThrowIfFalse(0 < EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, OBJ_sn2nid(param->second.groupName)));
 #endif
     }
+    else if (groupParams.isDhNamedGroup())
+    {
+        // RFC 7919 named groups: return the predefined parameters instead of
+        // generating fresh (slow and non-standard) ones.
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+        ThrowIfFalse(0 < EVP_PKEY_CTX_set_group_name(ctx, param->second.groupName));
+#else
+        ThrowIfFalse(0 < EVP_PKEY_CTX_set_dh_nid(ctx, OBJ_sn2nid(param->second.groupName)));
+#endif
+    }
 
     Key* params{nullptr};
     ThrowIfFalse(0 < EVP_PKEY_paramgen(ctx, &params));
@@ -166,6 +183,12 @@ KeyPtr GroupParams::generateKeyByParams(const GroupParams groupParams)
 {
     auto param = gGroupParams.find(groupParams.code());
     casket::ThrowIfTrue(param == gGroupParams.end(), "Unsupported group parameters");
+
+    if (groupParams.isDhNamedGroup())
+    {
+        auto params = generateParams(groupParams);
+        return generateKeyByParams(params);
+    }
 
     auto ctx = CryptoManager::getInstance().createKeyContext(param->second.algorithm);
     ThrowIfFalse(0 < EVP_PKEY_keygen_init(ctx));
@@ -193,7 +216,69 @@ KeyPtr GroupParams::generateKeyByParams(Key* params)
     return KeyPtr{pkey};
 }
 
-std::vector<uint8_t> GroupParams::deriveSecret(Key* privateKey, Key* publicKey, bool isTLSv3)
+KeyPtr GroupParams::generateDhParams(nonstd::span<const uint8_t> prime, nonstd::span<const uint8_t> generator)
+{
+    casket::ThrowIfTrue(prime.empty() || generator.empty(), "Empty DH parameters");
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    auto ctx = CryptoManager::getInstance().createKeyContext("DH");
+    ThrowIfFalse(0 < EVP_PKEY_fromdata_init(ctx));
+
+    BIGNUM* p = BN_bin2bn(prime.data(), prime.size(), nullptr);
+    ThrowIfTrue(p == nullptr);
+    BIGNUM* g = BN_bin2bn(generator.data(), generator.size(), nullptr);
+    ThrowIfTrue(g == nullptr);
+
+    OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+    ThrowIfTrue(bld == nullptr);
+    ThrowIfFalse(0 < OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p));
+    ThrowIfFalse(0 < OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, g));
+
+    OSSL_PARAM* params = OSSL_PARAM_BLD_to_param(bld);
+    ThrowIfTrue(params == nullptr);
+
+    Key* pkey{nullptr};
+    const int fromDataResult = EVP_PKEY_fromdata(ctx, &pkey, OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS, params);
+
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(bld);
+    BN_free(p);
+    BN_free(g);
+
+    ThrowIfFalse(0 < fromDataResult);
+    return KeyPtr{pkey};
+#else  /// ^(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    DH* dh = DH_new();
+    ThrowIfTrue(dh == nullptr);
+
+    BIGNUM* p = BN_bin2bn(prime.data(), prime.size(), nullptr);
+    ThrowIfTrue(p == nullptr);
+    BIGNUM* g = BN_bin2bn(generator.data(), generator.size(), nullptr);
+    ThrowIfTrue(g == nullptr);
+
+    if (DH_set0_pqg(dh, p, nullptr, g) != 1)
+    {
+        BN_free(p);
+        BN_free(g);
+        DH_free(dh);
+        casket::ThrowIfFalse(false, "Failed to set DH parameters");
+    }
+
+    Key* pkey = EVP_PKEY_new();
+    ThrowIfTrue(pkey == nullptr);
+
+    if (EVP_PKEY_assign_DH(pkey, dh) != 1)
+    {
+        DH_free(dh);
+        EVP_PKEY_free(pkey);
+        casket::ThrowIfFalse(false, "Failed to assign DH key");
+    }
+
+    return KeyPtr{pkey};
+#endif /// !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+}
+
+size_t GroupParams::deriveSecret(Key* privateKey, Key* publicKey, bool isTLSv3, nonstd::span<uint8_t> out)
 {
     size_t secretLength{0};
 
@@ -201,17 +286,16 @@ std::vector<uint8_t> GroupParams::deriveSecret(Key* privateKey, Key* publicKey, 
     crypto::ThrowIfFalse(0 < EVP_PKEY_derive_init(ctx));
     crypto::ThrowIfFalse(0 < EVP_PKEY_derive_set_peer(ctx, publicKey));
     crypto::ThrowIfFalse(0 < EVP_PKEY_derive(ctx, nullptr, &secretLength));
+    crypto::ThrowIfTrue(secretLength > out.size(), "Derived secret does not fit into the output buffer");
 
     if (isTLSv3 && AsymmKey::isAlgorithm(privateKey, "DH"))
     {
         crypto::ThrowIfFalse(0 < EVP_PKEY_CTX_set_dh_pad(ctx, 1));
     }
 
-    std::vector<uint8_t> secret(secretLength);
-    crypto::ThrowIfFalse(0 < EVP_PKEY_derive(ctx, secret.data(), &secretLength));
+    crypto::ThrowIfFalse(0 < EVP_PKEY_derive(ctx, out.data(), &secretLength));
 
-    secret.resize(secretLength);
-    return secret;
+    return secretLength;
 }
 
 } // namespace snet::crypto

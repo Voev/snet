@@ -201,6 +201,7 @@ Want StateMachine::decrypt(std::uint8_t* bufferIn, std::size_t bufferInSize, std
     auto result = doRead(bufferOut, *bufferOutSize);
     auto pendingOutputAfter = BIO_ctrl_pending(lowerLayer_);
 
+    *bufferOutSize = result > 0 ? static_cast<std::size_t>(result) : 0U;
     return handleResult(result, pendingOutputBefore, pendingOutputAfter, ec);
 }
 

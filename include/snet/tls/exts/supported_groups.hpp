@@ -143,17 +143,19 @@ public:
     }
 
     /// @brief Collects the ECDH-curve groups into @p out.
-    /// @param[out] out Output vector; cleared and filled with ECDH groups.
-    void getEcGroups(std::vector<crypto::GroupParams>& out) const
+    /// @param[out] out Output buffer; filled with up to @c out.size() ECDH groups.
+    /// @return Number of ECDH groups written (truncated at buffer capacity).
+    size_t getEcGroups(nonstd::span<crypto::GroupParams> out) const
     {
-        out.clear();
+        size_t count = 0;
         for (const auto& g : groups_)
         {
-            if (g.isPureEccGroup())
+            if (g.isPureEccGroup() && count < out.size())
             {
-                out.push_back(g);
+                out[count++] = g;
             }
         }
+        return count;
     }
 
     /// @brief Collects the FFDHE-range groups into @p out.

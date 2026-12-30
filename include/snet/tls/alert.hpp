@@ -3,7 +3,7 @@
 
 #pragma once
 #include <string>
-#include <vector>
+#include <cstdint>
 #include <casket/nonstd/span.hpp>
 
 namespace snet::tls
@@ -106,9 +106,10 @@ public:
     /// @return String representation.
     std::string toString() const;
 
-    /// @brief Method to serialize the alert message into a byte array.
-    /// @return Byte array.
-    std::vector<uint8_t> serialize() const;
+    /// @brief Serialize the alert message into the provided output buffer.
+    /// @param out Output buffer (at least 2 bytes).
+    /// @return Number of bytes written.
+    std::size_t serialize(nonstd::span<uint8_t> out) const;
 
 private:
     bool fatal_;

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <limits>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <snet/crypto/asymm_key.hpp>
 #include <snet/crypto/exception.hpp>
 #include <snet/crypto/cert.hpp>
+#include <snet/crypto/cert_verifier.hpp>
 #include <snet/crypto/cipher_traits.hpp>
 #include <snet/crypto/hash_traits.hpp>
 #include <snet/crypto/hmac_traits.hpp>
@@ -186,6 +188,10 @@ void Session::preprocessRecord(const std::int8_t sideIndex, Record* record)
         }
 
         casket::ThrowIfTrue(data.size() != 2, "wrong length for alert message: {}", data.size());
+        if (data[0] == 1 || data[0] == 2)
+        {
+            peerAlert_ = Alert(data);
+        }
     }
     else if (record->getType() == RecordType::Handshake)
     {
@@ -208,7 +214,17 @@ void Session::preprocessRecord(const std::int8_t sideIndex, Record* record)
         case HandshakeType::ServerHelloCode:
         {
             casket::ThrowIfFalse(sideIndex == 1, "Incorrect side index");
-            processServerHello(record->getHandshake<ServerHello>());
+            auto serverHello = record->getHandshake<ServerHello>();
+            if (serverHello.isHelloRetryRequest)
+            {
+                // Use the same span the transcript post-processing would:
+                // received records carry their bytes in the ciphertext view.
+                processHelloRetryRequest(serverHello, data);
+            }
+            else
+            {
+                processServerHello(serverHello);
+            }
             break;
         }
         case HandshakeType::EncryptedExtensionsCode:
@@ -277,6 +293,15 @@ void Session::preprocessRecord(const std::int8_t sideIndex, Record* record)
     }
 }
 
+void Session::appendTranscript(nonstd::span<const uint8_t> data)
+{
+    if (handshakeBuffer_.capacity() == 0)
+    {
+        handshakeBuffer_.reserve(MAX_PLAINTEXT_SIZE);
+    }
+    handshakeBuffer_.insert(handshakeBuffer_.end(), data.begin(), data.end());
+}
+
 void Session::postprocessRecord(const std::int8_t sideIndex, Record* record)
 {
     if (record->getType() != RecordType::Handshake)
@@ -297,8 +322,17 @@ void Session::postprocessRecord(const std::int8_t sideIndex, Record* record)
 
     switch (record->getHandshakeType())
     {
-    case HandshakeType::ClientHelloCode:
     case HandshakeType::ServerHelloCode:
+    {
+        if (helloRetryRequest_)
+        {
+            // HelloRetryRequest: processHelloRetryRequest() already restarted
+            // the transcript and appended the message there.
+            break;
+        }
+        [[fallthrough]];
+    }
+    case HandshakeType::ClientHelloCode:
     case HandshakeType::EncryptedExtensionsCode:
     case HandshakeType::ServerHelloDoneCode:
     case HandshakeType::ServerKeyExchangeCode:
@@ -307,14 +341,14 @@ void Session::postprocessRecord(const std::int8_t sideIndex, Record* record)
     case HandshakeType::CertificateRequestCode:
     case HandshakeType::CertificateVerifyCode:
     {
-        std::copy(data.begin(), data.end(), std::back_inserter(handshakeBuffer_));
+        appendTranscript(data);
         break;
     }
     case HandshakeType::FinishedCode:
     {
         if (metaInfo_.version == ProtocolVersion::TLSv1_3 || sideIndex == 0)
         {
-            std::copy(data.begin(), data.end(), std::back_inserter(handshakeBuffer_));
+            appendTranscript(data);
         }
         break;
     }
@@ -323,7 +357,7 @@ void Session::postprocessRecord(const std::int8_t sideIndex, Record* record)
         if (metaInfo_.version < ProtocolVersion::TLSv1_3)
         {
             // RFC 5077: 3.3 (must be included in transcript hash)
-            std::copy(data.begin(), data.end(), std::back_inserter(handshakeBuffer_));
+            appendTranscript(data);
         }
         break;
     }
@@ -332,11 +366,11 @@ void Session::postprocessRecord(const std::int8_t sideIndex, Record* record)
     }
 }
 
-void Session::keySchedule(const std::int8_t sideIndex, bool encrypt, Record* record)
+void Session::keySchedule(const int8_t sideIndex, bool encrypt, RecordType recordType, HandshakeType handshakeType)
 {
     if (getVersion() < ProtocolVersion::TLSv1_3)
     {
-        if (record->getType() == RecordType::ChangeCipherSpec)
+        if (recordType == RecordType::ChangeCipherSpec)
         {
             if (!flags_.test(SessionBit::Monitor))
             {
@@ -349,9 +383,9 @@ void Session::keySchedule(const std::int8_t sideIndex, bool encrypt, Record* rec
     }
     else
     {
-        if (record->getType() == RecordType::Handshake)
+        if (recordType == RecordType::Handshake)
         {
-            if (record->getHandshakeType() == HandshakeType::ServerHelloCode)
+            if (handshakeType == HandshakeType::ServerHelloCode && !helloRetryRequest_)
             {
                 if (!flags_.test(SessionBit::Monitor))
                 {
@@ -359,7 +393,7 @@ void Session::keySchedule(const std::int8_t sideIndex, bool encrypt, Record* rec
                     generateHandshakeKeyAndIv(encrypt);
                 }
             }
-            else if (record->getHandshakeType() == HandshakeType::FinishedCode)
+            else if (handshakeType == HandshakeType::FinishedCode)
             {
                 if (!flags_.test(SessionBit::Monitor))
                 {
@@ -368,7 +402,6 @@ void Session::keySchedule(const std::int8_t sideIndex, bool encrypt, Record* rec
                     generateApplicationKeyAndIv(sideIndex, encrypt);
                 }
 
-                /// @todo: pay attention to the HelloRetryRequest
                 flags_.set(sideIndex == 0 ? SessionBit::ClientCipherActive : SessionBit::ServerCipherActive);
             }
         }
@@ -433,7 +466,9 @@ void Session::decrypt(const int8_t sideIndex, Record* record)
 
 void Session::generateHandshakeSecret(Key* publicKey, Key* privateKey)
 {
-    auto ecdheSecret = GroupParams::deriveSecret(privateKey, publicKey, true);
+    std::array<uint8_t, MAX_DERIVED_SECRET_SIZE> ecdheBuffer;
+    const size_t ecdheLength = GroupParams::deriveSecret(privateKey, publicKey, true, ecdheBuffer);
+    const nonstd::span<const uint8_t> ecdheSecret(ecdheBuffer.data(), ecdheLength);
 
     /// RFC 8446. Section 7.1.
 
@@ -486,7 +521,8 @@ void Session::generateMasterSecret()
 
 void Session::generateTLSv13MasterSecret()
 {
-    if (!keyInfo_.handshakeSecret.empty())
+    /// master_secret is derived from the handshake secret once, at the server Finished.
+    if (!keyInfo_.handshakeSecret.empty() && keyInfo_.masterSecret.empty())
     {
         /// Generation of master_secret.
         keyInfo_.masterSecret.resize(HashTraits::getSize(handshakeHashAlg_));
@@ -496,7 +532,9 @@ void Session::generateTLSv13MasterSecret()
 
 void Session::generateApplicationTrafficSecrets()
 {
-    if (!keyInfo_.masterSecret.empty())
+    /// Application traffic secrets are derived once, over the transcript up to the server Finished.
+    /// Recomputing them at the client Finished would use a longer transcript and produce wrong keys.
+    if (!keyInfo_.masterSecret.empty() && keyInfo_.clientAppTrafficSecret.empty())
     {
         std::array<uint8_t, EVP_MAX_MD_SIZE> buffer;
         auto transcriptHash = getTranscriptHash(buffer);
@@ -725,9 +763,9 @@ void Session::setSecrets(const SecretNode* secrets)
     keyInfo_.serverAppTrafficSecret.assign(secrets->serverAppTrafficSecret);
 }
 
-void Session::setPremasterSecret(std::vector<std::uint8_t> pms)
+void Session::setPremasterSecret(nonstd::span<const std::uint8_t> pms)
 {
-    PMS_ = std::move(pms);
+    PMS_.assign(pms.begin(), pms.end());
 }
 
 void Session::setServerKey(Key* key)
@@ -735,12 +773,29 @@ void Session::setServerKey(Key* key)
     serverKey_ = crypto::AsymmKey::shallowCopy(key);
 }
 
+void Session::setClientKey(Key* key)
+{
+    clientKey_ = crypto::AsymmKey::shallowCopy(key);
+}
+
 void Session::processClientHello(const ClientHello& clientHello)
 {
+    // An updated Client Hello completes the HelloRetryRequest exchange.
+    helloRetryRequest_ = false;
+
     metaInfo_.version = clientHello.version;
 
     assert(clientHello.random.size() == TLS_RANDOM_SIZE);
     std::copy_n(clientHello.random.data(), TLS_RANDOM_SIZE, clientRandom_.data());
+
+    // Keep an owned snapshot of the fields callers (MITM relay, probe) need
+    // after the record backing clientHello is released.
+    clientHelloVersion_ = clientHello.version;
+    clientSuites_.clear();
+    for (const auto suite : clientHello.suites)
+        clientSuites_.push_back(suite);
+    clientSessionIdLen_ = std::min(clientHello.sessionID.size(), clientSessionId_.size());
+    std::copy_n(clientHello.sessionID.data(), clientSessionIdLen_, clientSessionId_.begin());
 
     if (metaInfo_.version != ProtocolVersion::SSLv3_0)
     {
@@ -763,7 +818,12 @@ void Session::constructClientHello(const ClientHelloPolicy& policy)
     const ProtocolVersion legacyVersion =
         negotiated >= ProtocolVersion::TLSv1_3 ? ProtocolVersion::TLSv1_2 : negotiated;
 
-    Rand::generate(clientRandom_);
+    if (!helloRetryRequest_)
+    {
+        Rand::generate(clientRandom_);
+    }
+    // On HelloRetryRequest the updated ClientHello keeps the original
+    // client_random (RFC 8446 §4.1.2).
 
     Extensions extensions;
     extensions.reserve(8);
@@ -813,7 +873,15 @@ void Session::constructClientHello(const ClientHelloPolicy& policy)
     {
         casket::ThrowIfFalse(!filteredGroups.empty(), "no common groups for key_share");
 
-        const auto group = filteredGroups.front();
+        crypto::GroupParams group = filteredGroups.front();
+
+        if (helloRetryRequest_)
+        {
+            // The server picked a key_share group in HelloRetryRequest
+            // (RFC 8446 §4.2.8); the updated ClientHello must offer it.
+            group = hrrGroup_;
+        }
+
         ephemeralPrivateKey_ = crypto::GroupParams::generateKeyByParams(group);
         sharedGroupParams_ = group;
         const snet::crypto::GroupParams groups[] = {group};
@@ -864,10 +932,17 @@ void Session::constructClientHello(const ClientHelloPolicy& policy)
     record->serializeHandshake(HandshakeMessage(std::move(ch)), 0, *this);
     casket::ThrowIfFalse(addOutgoingRecord(0, record.get()), "outgoing records overflow");
     record.release();
+
+    // The updated ClientHello has been emitted: HelloRetryRequest handled.
+    helloRetryRequest_ = false;
 }
 
 void Session::processServerHello(const ServerHello& serverHello)
 {
+    // The real ServerHello ends the HelloRetryRequest exchange; without this
+    // the transcript post-processing would keep skipping ServerHello records.
+    helloRetryRequest_ = false;
+
     assert(serverHello.random.size() == TLS_RANDOM_SIZE);
     std::copy_n(serverHello.random.data(), TLS_RANDOM_SIZE, serverRandom_.data());
 
@@ -917,6 +992,58 @@ void Session::processServerHello(const ServerHello& serverHello)
             }
         }
     }
+}
+
+void Session::processHelloRetryRequest(const ServerHello& serverHello, nonstd::span<const uint8_t> hrrMessage)
+{
+    assert(serverHello.isHelloRetryRequest);
+
+    // The cipher suite and version in a HelloRetryRequest are final
+    // (RFC 8446 §4.1.4); they also fix the handshake hash algorithm.
+    metaInfo_.cipherSuite = CipherSuiteManager::getInstance().getCipherSuiteById(serverHello.cipherSuite);
+    casket::ThrowIfFalse(metaInfo_.cipherSuite, "Cipher suite not found");
+
+    serverExtensions_.deserialize(Side::Server, serverHello.extensionsData, HandshakeType::HelloRetryRequestCode);
+
+    if (serverExtensions_.has(tls::ExtensionCode::SupportedVersions))
+    {
+        auto ext = serverExtensions_.get<tls::SupportedVersions>();
+        metaInfo_.version = std::move(ext->versions()[0]);
+    }
+
+    // Resolve the handshake hash algorithm before restarting the transcript.
+    fetchAlgorithms();
+
+    // RFC 8446 §4.2.8: the HelloRetryRequest key_share carries the group
+    // the client must use in its updated ClientHello.
+    auto keyShare = serverExtensions_.get<KeyShare>();
+    casket::ThrowIfFalse(keyShare != nullptr, "HelloRetryRequest missing key_share");
+
+    hrrGroup_ = keyShare->selectedGroup();
+    casket::ThrowIfFalse(hrrGroup_ != crypto::GroupParams::NONE, "HelloRetryRequest key_share: no group selected");
+
+    // Transcript restart (RFC 8446 §4.4.1): replace the initial ClientHello
+    // with a synthetic message_hash message holding its hash, then append
+    // the HelloRetryRequest itself.
+    std::array<uint8_t, EVP_MAX_MD_SIZE> hashBuf{};
+    auto transcriptHash = getTranscriptHash(hashBuf);
+
+    const auto hashSize = static_cast<std::uint32_t>(transcriptHash.size());
+    casket::ThrowIfFalse(hashSize > 0 && hashSize <= 0xFFFFFF, "unexpected transcript hash size");
+
+    handshakeBuffer_.clear();
+    handshakeBuffer_.reserve(hrrMessage.size() + 4 + hashSize);
+
+    // HandshakeCCSCode (254) is the message_hash type reserved by TLS 1.3.
+    handshakeBuffer_.push_back(static_cast<std::uint8_t>(HandshakeType::HandshakeCCSCode));
+    handshakeBuffer_.push_back(casket::get_byte<1>(hashSize));
+    handshakeBuffer_.push_back(casket::get_byte<2>(hashSize));
+    handshakeBuffer_.push_back(casket::get_byte<3>(hashSize));
+    handshakeBuffer_.insert(handshakeBuffer_.end(), transcriptHash.begin(), transcriptHash.end());
+
+    appendTranscript(hrrMessage);
+
+    helloRetryRequest_ = true;
 }
 
 void Session::constructServerHello(const ServerHelloPolicy& policy)
@@ -991,9 +1118,18 @@ void Session::constructServerHello(const ServerHelloPolicy& policy)
         auto* clientKeyShare = clientExtensions_.get<KeyShare>();
         casket::ThrowIfFalse(clientKeyShare != nullptr, "TLS 1.3 ClientHello missing key_share");
 
-        // Client's public key for the selected group.
-        auto peerKey = clientKeyShare->getPublicKey(0);
-        casket::ThrowIfFalse(peerKey, "key_share: no entry for selected group {}", policy.group.wireCode());
+        // Client's public key for the selected group. The peer may offer groups
+        // we do not implement (e.g. X25519MLKEM768) before the chosen one, so
+        // the entry must be located by group, not by position.
+        std::vector<crypto::GroupParams> offeredGroups;
+        clientKeyShare->offeredGroups(offeredGroups);
+        const auto entry = std::find(offeredGroups.begin(), offeredGroups.end(), policy.group);
+        casket::ThrowIfFalse(entry != offeredGroups.end(),
+                             "key_share: no entry for selected group {}",
+                             policy.group.wireCode());
+        auto peerKey = clientKeyShare->getPublicKey(static_cast<std::size_t>(
+            std::distance(offeredGroups.begin(), entry)));
+        casket::ThrowIfFalse(peerKey, "key_share: cannot reconstruct peer key");
 
         // Generate the server's ephemeral key for the same group.
         auto serverEphKey = crypto::GroupParams::generateKeyByParams(policy.group);
@@ -1065,6 +1201,15 @@ void Session::processCertificate(const int8_t sideIndex, const Certificate& cert
         {
             serverCert_ = crypto::Cert::fromBuffer(message.entryList[0].certData);
         }
+
+        if (verifyPeerCertificate_)
+        {
+            peerChain_.clear();
+            for (std::size_t i = 1; i < message.entryCount; ++i)
+            {
+                peerChain_.push_back(crypto::Cert::fromBuffer(message.entryList[i].certData));
+            }
+        }
     }
     else if (std::holds_alternative<TLSv1Certificate>(certificate.message))
     {
@@ -1077,9 +1222,60 @@ void Session::processCertificate(const int8_t sideIndex, const Certificate& cert
         {
             serverCert_ = crypto::Cert::fromBuffer(message.entryList[0].certData);
         }
+
+        if (verifyPeerCertificate_)
+        {
+            peerChain_.clear();
+            for (std::size_t i = 1; i < message.entryCount; ++i)
+            {
+                peerChain_.push_back(crypto::Cert::fromBuffer(message.entryList[i].certData));
+            }
+        }
     }
 
-    /// @todo verify certificate chain
+    if (verifyPeerCertificate_)
+    {
+        verifyPeerCertificate(sideIndex);
+    }
+}
+
+void Session::addTrustedCertificate(X509Cert* cert)
+{
+    casket::ThrowIfTrue(cert == nullptr, "Null trust anchor");
+
+    if (!trustStore_)
+    {
+        trustStore_.emplace();
+    }
+
+    trustStore_->addCA(cert);
+}
+
+void Session::verifyPeerCertificate(const int8_t sideIndex)
+{
+    auto leaf = sideIndex == 0 ? clientCert_.get() : serverCert_.get();
+    casket::ThrowIfTrue(leaf == nullptr, "Peer certificate missing");
+    casket::ThrowIfTrue(!trustStore_, "No trusted certificates configured");
+
+    crypto::CertVerifier verifier{*trustStore_};
+
+    if (!peerChain_.empty())
+    {
+        // The store context clones the chain internally, so a borrowed stack
+        // referencing the owned peerChain_ entries is enough here.
+        CertStack0Ptr chain(sk_X509_new_null());
+        crypto::ThrowIfTrue(chain == nullptr);
+
+        for (auto& cert : peerChain_)
+        {
+            crypto::ThrowIfTrue(sk_X509_push(chain.get(), cert.get()) <= 0);
+        }
+
+        verifier.setChain(chain.get());
+    }
+
+    const auto ec = verifier.verify(leaf);
+    casket::ThrowIfFalse(!ec, "Peer certificate verification failed: {}", ec.message());
 }
 
 void Session::constructCertificate(const int8_t sideIndex)
@@ -1096,6 +1292,11 @@ void Session::constructCertificate(const int8_t sideIndex)
 
         entry.cert = sideIndex == 0 ? clientCert_.get() : serverCert_.get();
         entry.extensions = nullptr;
+
+        if (const auto* certRequest = getCertificateRequest())
+        {
+            message.requestContext = nonstd::span<const uint8_t>(certRequest->context);
+        }
 
         message.entryList[0] = std::move(entry);
         message.entryCount = 1;
@@ -1125,9 +1326,31 @@ void Session::constructCertificate(const int8_t sideIndex)
 
 void Session::processCertificateRequest(const std::int8_t sideIndex, const CertificateRequest& certRequest)
 {
-    /// @todo: do it.
     (void)sideIndex;
-    (void)certRequest;
+
+    ReceivedCertificateRequest request;
+
+    if (const auto* tls13 = std::get_if<TLSv13CertificateRequest>(&certRequest.message))
+    {
+        request.version = ProtocolVersion::TLSv1_3;
+        request.context.assign(tls13->certRequestContext.begin(), tls13->certRequestContext.end());
+        request.extsData.assign(tls13->extensionsData.begin(), tls13->extensionsData.end());
+    }
+    else if (const auto* tls12 = std::get_if<TLSv12CertificateRequest>(&certRequest.message))
+    {
+        request.version = metaInfo_.version;
+        request.certTypes.assign(tls12->certTypes.begin(), tls12->certTypes.end());
+        request.sigAlgs.assign(tls12->supportedSigAlgs.begin(), tls12->supportedSigAlgs.end());
+        request.authorities.assign(tls12->certAuthorities.begin(), tls12->certAuthorities.end());
+    }
+    else if (const auto* tls1 = std::get_if<TLSv1CertificateRequest>(&certRequest.message))
+    {
+        request.version = metaInfo_.version;
+        request.certTypes.assign(tls1->certTypes.begin(), tls1->certTypes.end());
+        request.authorities.assign(tls1->certAuthorities.begin(), tls1->certAuthorities.end());
+    }
+
+    receivedCertRequest_ = std::move(request);
 }
 
 void Session::processCertificateVerify(const int8_t sideIndex, const CertificateVerify& certVerify)
@@ -1189,17 +1412,43 @@ void Session::constructCertificateVerify(const int8_t sideIndex)
         CertificateVerify certVerify;
         std::array<uint8_t, EVP_MAX_MD_SIZE> transcriptHashBuffer;
 
-        /// @todo: keep your mind for client side.
+        Key* privateKey = (sideIndex == 1 ? serverKey_.get() : clientKey_.get());
+        casket::ThrowIfTrue(privateKey == nullptr, "No private key to sign CertificateVerify");
 
-        ThrowIfFalse(clientExtensions_.has<SignatureAlgorithms>(), "SignatureAlgorithms extensions not found");
-        auto sigAlgs = clientExtensions_.get<SignatureAlgorithms>();
+        // The scheme must be acceptable to the peer: when the server signs, the
+        // client's SignatureAlgorithms extension applies; when the client signs,
+        // the CertificateRequest extensions take precedence, then the server's
+        // encrypted extensions.
+        Extensions crExtensions;
+        const Extensions* peerExtensions = &clientExtensions_;
+        if (sideIndex == 0)
+        {
+            if (receivedCertRequest_ && !receivedCertRequest_->extsData.empty())
+            {
+                crExtensions.deserialize(Side::Server,
+                                         nonstd::span<const uint8_t>(receivedCertRequest_->extsData),
+                                         HandshakeType::CertificateRequestCode);
+            }
 
-        Key* privateKey = (sideIndex == 1 ? serverKey_.get() : nullptr);
+            if (crExtensions.has<SignatureAlgorithms>())
+            {
+                peerExtensions = &crExtensions;
+            }
+            else if (serverEncExtensions_.has<SignatureAlgorithms>())
+            {
+                peerExtensions = &serverEncExtensions_;
+            }
+        }
+
+        ThrowIfFalse(peerExtensions->has<SignatureAlgorithms>(), "SignatureAlgorithms extensions not found");
+        auto sigAlgs = peerExtensions->get<SignatureAlgorithms>();
         auto scheme =
             ChooseSignatureScheme(privateKey, SignatureScheme::supportedSchemes(), sigAlgs->supportedSchemes());
-
         auto transcriptHash = getTranscriptHash(transcriptHashBuffer);
-        std::vector<uint8_t> signatureBuffer(crypto::AsymmKey::getKeySize(privateKey));
+        std::array<uint8_t, MAX_SIGNATURE_SIZE> signatureBuffer;
+        const int signatureKeySize = crypto::AsymmKey::getKeySize(privateKey);
+        casket::ThrowIfTrue(signatureKeySize <= 0 || static_cast<size_t>(signatureKeySize) > signatureBuffer.size(),
+                            "Private key size exceeds signature buffer");
         auto signature =
             CertificateVerify::doTLSv13Sign(scheme, sideIndex, hashCtx_, privateKey, transcriptHash, signatureBuffer);
 
@@ -1235,6 +1484,19 @@ void Session::processServerKeyExchange(const ServerKeyExchange& keyExchange)
         AsymmKey::setEncodedPublicKey(publicKey, ecdhe.publicPoint);
         peerPublicKey_ = std::move(publicKey);
     }
+    else if (std::holds_alternative<DhParams>(keyExchange.params))
+    {
+        const auto& dhe = std::get<DhParams>(keyExchange.params);
+        casket::ThrowIfTrue(dhe.prime.empty() || dhe.generator.empty() || dhe.publicValue.empty(),
+                            "Incomplete DH parameters in ServerKeyExchange");
+
+        auto params = GroupParams::generateDhParams(dhe.prime, dhe.generator);
+        ephemeralPrivateKey_ = GroupParams::generateKeyByParams(params);
+
+        KeyPtr publicKey = GroupParams::generateDhParams(dhe.prime, dhe.generator);
+        AsymmKey::setEncodedPublicKey(publicKey, dhe.publicValue);
+        peerPublicKey_ = std::move(publicKey);
+    }
 
     /// RFC 4492: section-5.4
     if (!keyExchange.signature.empty())
@@ -1244,12 +1506,14 @@ void Session::processServerKeyExchange(const ServerKeyExchange& keyExchange)
         auto signature = keyExchange.signature;
         auto hash = resolveSignatureHash(scheme, metaInfo_, publicKey);
 
-        std::vector<uint8_t> tbs;
-        tbs.reserve(2 * TLS_RANDOM_SIZE + keyExchange.data.size());
+        casket::ThrowIfTrue(keyExchange.data.size() > MAX_PLAINTEXT_SIZE, "Server key exchange data too large");
+        std::array<uint8_t, MAX_PLAINTEXT_SIZE + 2 * TLS_RANDOM_SIZE> tbsBuffer;
 
-        tbs.insert(tbs.end(), clientRandom_.begin(), clientRandom_.end());
-        tbs.insert(tbs.end(), serverRandom_.begin(), serverRandom_.end());
-        tbs.insert(tbs.end(), keyExchange.data.begin(), keyExchange.data.end());
+        std::copy(clientRandom_.begin(), clientRandom_.end(), tbsBuffer.data());
+        std::copy(serverRandom_.begin(), serverRandom_.end(), tbsBuffer.data() + TLS_RANDOM_SIZE);
+        std::copy(keyExchange.data.begin(), keyExchange.data.end(), tbsBuffer.data() + 2 * TLS_RANDOM_SIZE);
+
+        const nonstd::span<const uint8_t> tbs(tbsBuffer.data(), 2 * TLS_RANDOM_SIZE + keyExchange.data.size());
 
         HashTraits::resetContext(hashCtx_);
         Signature::verifyMessage(hashCtx_, scheme.getKeyAlgorithm(), hash, publicKey, signature, tbs);
@@ -1265,8 +1529,7 @@ void Session::constructServerKeyExchange(const int8_t sideIndex)
 
     const auto& supportedGroupsByPeer = clientExtensions_.get<SupportedGroups>();
 
-    /// @todo 512 - it's magic number which must be replaced
-    std::array<uint8_t, 2 * TLS_RANDOM_SIZE + 512> tbsBuffer;
+    std::array<uint8_t, 2 * TLS_RANDOM_SIZE + MAX_SKX_PARAMS_SIZE> tbsBuffer;
     size_t tbsLength = 0;
     size_t tbsParamsStart = 0;
 
@@ -1278,14 +1541,28 @@ void Session::constructServerKeyExchange(const int8_t sideIndex)
 
     tbsParamsStart = tbsLength;
 
-    std::vector<uint8_t> signatureBuffer(crypto::AsymmKey::getKeySize(serverKey_));
+    std::array<uint8_t, MAX_SIGNATURE_SIZE> signatureBuffer;
+    const int signatureKeySize = crypto::AsymmKey::getKeySize(serverKey_);
+    casket::ThrowIfTrue(signatureKeySize <= 0 || static_cast<size_t>(signatureKeySize) > signatureBuffer.size(),
+                        "Server key size exceeds signature buffer");
     auto kex = CipherSuiteGetKeyExchange(metaInfo_.cipherSuite);
 
     if (kex == NID_kx_dhe)
     {
         auto& dheParams = keyExchange.params.emplace<DhParams>();
 
-        /// @todo: get DH params
+        // RFC 7919 ffdhe2048: predefined parameters, no expensive paramgen.
+        auto params = GroupParams::generateParams(GroupParams::FFDHE_2048);
+        ephemeralPrivateKey_ = GroupParams::generateKeyByParams(params);
+
+        dhPrime_ = AsymmKey::getDhPrime(params);
+        dhGenerator_ = AsymmKey::getDhGenerator(params);
+
+        auto encodedKey = AsymmKey::getEncodedPublicKey(ephemeralPrivateKey_);
+
+        dheParams.prime = {dhPrime_.data(), dhPrime_.size()};
+        dheParams.generator = {dhGenerator_.data(), dhGenerator_.size()};
+        dheParams.publicValue = encodedKey;
 
         auto serializedLength =
             dheParams.serialize({tbsBuffer.data() + tbsParamsStart, tbsBuffer.size() - tbsParamsStart});
@@ -1294,10 +1571,9 @@ void Session::constructServerKeyExchange(const int8_t sideIndex)
     }
     else if (kex == NID_kx_ecdhe || kex == NID_kx_ecdhe_psk)
     {
-        std::vector<crypto::GroupParams> ecGroups;
-
-        supportedGroupsByPeer->getEcGroups(ecGroups);
-        sharedGroupParams_ = ChooseKeyExchangeGroup(ecGroups, {});
+        std::array<crypto::GroupParams, 64> ecGroups;
+        const size_t ecGroupsCount = supportedGroupsByPeer->getEcGroups(ecGroups);
+        sharedGroupParams_ = ChooseKeyExchangeGroup({ecGroups.data(), ecGroupsCount}, {});
         casket::ThrowIfTrue(sharedGroupParams_ == GroupParams::NONE, "No shared ECC group with client");
 
         ephemeralPrivateKey_ = GroupParams::generateKeyByParams(sharedGroupParams_);
@@ -1365,7 +1641,23 @@ void Session::processClientKeyExchange(const ClientKeyExchange& keyExchange)
         KeyPtr publicKey = GroupParams::generateParams(sharedGroupParams_);
         AsymmKey::setEncodedPublicKey(publicKey, params.ecdhPublic);
         peerPublicKey_ = std::move(publicKey);
-        PMS_ = GroupParams::deriveSecret(ephemeralPrivateKey_, peerPublicKey_, false);
+        std::array<uint8_t, MAX_DERIVED_SECRET_SIZE> pmsBuffer;
+        const size_t pmsLength = GroupParams::deriveSecret(ephemeralPrivateKey_, peerPublicKey_, false, pmsBuffer);
+        PMS_.assign(pmsBuffer.data(), pmsBuffer.data() + pmsLength);
+    }
+    else if (std::holds_alternative<ClientDhPublic>(keyExchange.params))
+    {
+        const auto& params = std::get<ClientDhPublic>(keyExchange.params);
+        casket::ThrowIfTrue(dhPrime_.empty() || dhGenerator_.empty() || params.dhPublic.empty(),
+                            "Incomplete DH key exchange data");
+
+        KeyPtr publicKey = GroupParams::generateDhParams(dhPrime_, dhGenerator_);
+        AsymmKey::setEncodedPublicKey(publicKey, params.dhPublic);
+        peerPublicKey_ = std::move(publicKey);
+
+        std::array<uint8_t, MAX_DERIVED_SECRET_SIZE> pmsBuffer;
+        const size_t pmsLength = GroupParams::deriveSecret(ephemeralPrivateKey_, peerPublicKey_, false, pmsBuffer);
+        PMS_.assign(pmsBuffer.data(), pmsBuffer.data() + pmsLength);
     }
     else if (std::holds_alternative<EncryptedPreMasterSecret>(keyExchange.params))
     {
@@ -1388,19 +1680,53 @@ void Session::processClientKeyExchange(const ClientKeyExchange& keyExchange)
         crypto::ThrowIfFalse(0 < EVP_PKEY_CTX_set_params(ctx, params));
 
 #else  /// ^(OPENSSL_VERSION_NUMBER >= 0x30000000L)
-       /// @todo: support it.
+        crypto::ThrowIfFalse(0 < EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING));
 #endif /// !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
 
         size_t size{0};
         crypto::ThrowIfFalse(
             0 < EVP_PKEY_decrypt(ctx, nullptr, &size, msg.preMasterSecret.data(), msg.preMasterSecret.size()));
+        crypto::ThrowIfTrue(size > SSL_MAX_MASTER_KEY_LENGTH, "Premaster secret too large");
 
-        std::vector<std::uint8_t> pms(size);
+        crypto::SecureArray<std::uint8_t, SSL_MAX_MASTER_KEY_LENGTH> pms;
+        pms.resize(size);
         crypto::ThrowIfFalse(
             0 < EVP_PKEY_decrypt(ctx, pms.data(), &size, msg.preMasterSecret.data(), msg.preMasterSecret.size()));
-        pms.resize(size);
 
-        setPremasterSecret(std::move(pms));
+        setPremasterSecret(nonstd::span<const std::uint8_t>(pms.data(), size));
+
+#else  /// ^(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+
+        // RFC 5246, 7.4.7.1 (Bleichenbacher countermeasure): any error during
+        // decryption or version check must not be reported to the peer.  Use a
+        // random premaster secret instead so the handshake fails only later,
+        // at Finished, without leaking a padding oracle.
+        crypto::SecureArray<std::uint8_t, MAX_SIGNATURE_SIZE> decrypted;
+        decrypted.resize(static_cast<std::size_t>(EVP_PKEY_size(serverKey_)));
+
+        size_t size{0};
+        bool ok = EVP_PKEY_decrypt(
+                      ctx, decrypted.data(), &size, msg.preMasterSecret.data(), msg.preMasterSecret.size())
+                  > 0;
+        ok = ok && size == SSL_MAX_MASTER_KEY_LENGTH;
+
+        if (ok)
+        {
+            const uint16_t value = metaInfo_.version.code();
+            ok = decrypted[0] == casket::get_byte<0>(value) && decrypted[1] == casket::get_byte<1>(value);
+        }
+
+        if (!ok)
+        {
+            size = SSL_MAX_MASTER_KEY_LENGTH;
+            Rand::generate(nonstd::span<std::uint8_t>(decrypted.data(), size));
+        }
+
+        setPremasterSecret(nonstd::span<const std::uint8_t>(decrypted.data(), size));
+
+#endif /// !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
     }
 }
 
@@ -1420,7 +1746,23 @@ void Session::constructClientKeyExchange(const int8_t sideIndex)
 
         auto& ecdh = keyExchange.params.emplace<ClientEcdhPublic>();
         ecdh.ecdhPublic = publicKey;
-        PMS_ = GroupParams::deriveSecret(ephemeralPrivateKey_, peerPublicKey_, false);
+        std::array<uint8_t, MAX_DERIVED_SECRET_SIZE> pmsBuffer;
+        const size_t pmsLength = GroupParams::deriveSecret(ephemeralPrivateKey_, peerPublicKey_, false, pmsBuffer);
+        PMS_.assign(pmsBuffer.data(), pmsBuffer.data() + pmsLength);
+        record->serializeHandshake(HandshakeMessage(std::move(keyExchange)), sideIndex, *this);
+    }
+    else if (kex == NID_kx_dhe)
+    {
+        // Ephemeral and peer keys were set up in processServerKeyExchange().
+        std::vector<uint8_t> publicKey = AsymmKey::getEncodedPublicKey(ephemeralPrivateKey_);
+
+        auto& dh = keyExchange.params.emplace<ClientDhPublic>();
+        dh.dhPublic = publicKey;
+
+        std::array<uint8_t, MAX_DERIVED_SECRET_SIZE> pmsBuffer;
+        const size_t pmsLength = GroupParams::deriveSecret(ephemeralPrivateKey_, peerPublicKey_, false, pmsBuffer);
+        PMS_.assign(pmsBuffer.data(), pmsBuffer.data() + pmsLength);
+
         record->serializeHandshake(HandshakeMessage(std::move(keyExchange)), sideIndex, *this);
     }
     else if (kex == NID_kx_rsa)
@@ -1442,13 +1784,13 @@ void Session::constructClientKeyExchange(const int8_t sideIndex)
         crypto::ThrowIfFalse(0 < EVP_PKEY_encrypt_init(ctx));
         size_t size{0};
         crypto::ThrowIfFalse(0 < EVP_PKEY_encrypt(ctx, nullptr, &size, PMS_.data(), PMS_.size()));
+        crypto::ThrowIfTrue(size > MAX_SIGNATURE_SIZE, "Encrypted premaster secret too large");
 
-        std::vector<std::uint8_t> encryptedData(size);
+        std::array<std::uint8_t, MAX_SIGNATURE_SIZE> encryptedData;
         crypto::ThrowIfFalse(0 < EVP_PKEY_encrypt(ctx, encryptedData.data(), &size, PMS_.data(), PMS_.size()));
-        encryptedData.resize(size);
 
         auto& params = keyExchange.params.emplace<EncryptedPreMasterSecret>();
-        params.preMasterSecret = encryptedData;
+        params.preMasterSecret = {encryptedData.data(), size};
         record->serializeHandshake(HandshakeMessage(std::move(keyExchange)), sideIndex, *this);
     }
 
@@ -1604,8 +1946,27 @@ void Session::constructFinished(const int8_t sideIndex)
 
 void Session::processNewSessionTicket(const NewSessionTicket& sessionTicket)
 {
-    /// @todo: support it.
-    (void)sessionTicket;
+    ReceivedSessionTicket ticket;
+    ticket.receivedAt = std::chrono::steady_clock::now();
+
+    if (const auto* tls13 = std::get_if<TLSv13NewSessionTicket>(&sessionTicket.message))
+    {
+        ticket.version = ProtocolVersion::TLSv1_3;
+        ticket.ticketLifetime = tls13->ticketLifetime;
+        ticket.ticketAgeAdd = tls13->ticketAgeAdd;
+        ticket.ticketNonce.assign(tls13->ticketNonce.begin(), tls13->ticketNonce.end());
+        ticket.ticket.assign(tls13->ticket.begin(), tls13->ticket.end());
+        ticket.extsData.assign(tls13->extsData.begin(), tls13->extsData.end());
+    }
+    else if (const auto* tls12 = std::get_if<TLSv1NewSessionTicket>(&sessionTicket.message))
+    {
+        ticket.version = metaInfo_.version;
+        ticket.ticketLifetime = tls12->ticketLifetime;
+        ticket.ticket.assign(tls12->ticket.begin(), tls12->ticket.end());
+    }
+
+    receivedTicket_ = std::move(ticket);
+    ++sessionTicketCount_;
 }
 
 void Session::processKeyUpdate(const std::int8_t sideIndex, const KeyUpdate& keyUpdate)
@@ -1757,6 +2118,68 @@ std::size_t Session::flush(IByteWriter& writer) noexcept
         ++n;
     }
     return n;
+}
+
+std::size_t Session::writeApplicationData(const int8_t sideIndex, nonstd::span<const uint8_t> data)
+{
+    const size_t offset = getWriteRecordOffset(sideIndex);
+    const size_t maxChunk = MAX_PLAINTEXT_SIZE - offset - 1;
+
+    size_t consumed = 0;
+    while (consumed < data.size())
+    {
+        const size_t chunk = std::min(data.size() - consumed, maxChunk);
+
+        auto record = recordPool_.acquireScoped();
+        if (!record)
+        {
+            break;
+        }
+
+        record->serializeApplicationData(data.subspan(consumed, chunk), sideIndex, *this);
+
+        if (!addOutgoingRecord(sideIndex, record.get()))
+        {
+            break;
+        }
+
+        record.release();
+        consumed += chunk;
+    }
+
+    return consumed;
+}
+
+void Session::relayApplicationData(Record& record, const int8_t sideIndex)
+{
+    record.retagApplicationData(getWriteRecordOffset(sideIndex), sideIndex, *this);
+    record.retain();
+
+    const bool queued = addOutgoingRecord(sideIndex, &record);
+    if (!queued)
+    {
+        recordPool_.release(&record);
+    }
+    casket::ThrowIfFalse(queued, "outgoing records overflow");
+}
+
+bool Session::writeAlert(const int8_t sideIndex, const Alert& alert)
+{
+    auto record = recordPool_.acquireScoped();
+    if (!record)
+    {
+        return false;
+    }
+
+    record->serializeAlert(alert, sideIndex, *this);
+
+    if (!addOutgoingRecord(sideIndex, record.get()))
+    {
+        return false;
+    }
+
+    record.release();
+    return true;
 }
 
 } // namespace snet::tls

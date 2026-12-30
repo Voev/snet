@@ -181,6 +181,10 @@ static constexpr SignatureScheme gAllSupportedSchemes[] = {
     SignatureScheme::Code::EDDSA_25519,
     SignatureScheme::Code::EDDSA_448,
 
+    SignatureScheme::Code::RSA_PSS_RSAE_SHA256,
+    SignatureScheme::Code::RSA_PSS_RSAE_SHA384,
+    SignatureScheme::Code::RSA_PSS_RSAE_SHA512,
+
     SignatureScheme::Code::RSA_PSS_PSS_SHA256,
     SignatureScheme::Code::RSA_PSS_PSS_SHA384,
     SignatureScheme::Code::RSA_PSS_PSS_SHA512,

@@ -140,6 +140,18 @@ std::size_t ServerHello::serialize(nonstd::span<uint8_t> output) const noexcept
         }
         pos += n;
     }
+    else if (!extensionsData.empty())
+    {
+        // Relayed message (e.g. HelloRetryRequest): extensions were never
+        // parsed; emit the raw block verbatim to preserve the bytes the peer
+        // sent, which the transcript hashes over.
+        if (output.size_bytes() - pos < extensionsData.size())
+        {
+            return kSerializationFailed;
+        }
+        std::memcpy(output.data() + pos, extensionsData.data(), extensionsData.size());
+        pos += extensionsData.size();
+    }
 
     return pos;
 }

@@ -1,17 +1,18 @@
 #include <snet/tls/policy/client_hello_policy.hpp>
 
+#include <snet/tls/extensions.hpp>
 #include <snet/tls/session.hpp>
 
 namespace snet::tls
 {
 
-ClientHelloPolicy ClientHelloPolicy::make(const ClientHello& src, const Session& processedOn,
+ClientHelloPolicy ClientHelloPolicy::make(const Session& processedOn,
                                           nonstd::span<ProtocolVersion> versionsBuf) noexcept
 {
+    const Extensions& exts = processedOn.getClientExtensions();
     ClientHelloPolicy p;
-    const auto& exts = processedOn.getClientExtensions();
 
-    // SNI: direct view into the extension.
+    // SNI: direct view into the extension (owned by the session).
     if (exts.has(ExtensionCode::ServerNameIndication))
         p.sni = exts.get<ServerNameIndicator>()->getHostname();
 
@@ -25,20 +26,18 @@ ClientHelloPolicy ClientHelloPolicy::make(const ClientHello& src, const Session&
     }
     else
     {
-        versionsBuf[0] = src.version;
+        versionsBuf[0] = processedOn.getClientVersion();
         vCount = 1;
     }
     p.versions = {versionsBuf.data(), vCount};
 
-    // Cipher suites: direct view into CH wire bytes (big-endian pairs).
-    p.suites = src.suites;
+    // Cipher suites / session ID: session-owned snapshots.
+    p.suites = processedOn.getClientSuites().span();
+    p.sessionId = processedOn.getClientSessionId();
 
     // Groups: direct view into extension.
     if (exts.has(ExtensionCode::SupportedGroups))
         p.groups = exts.get<SupportedGroups>()->groups();
-
-    // Session ID: direct view into CH.
-    p.sessionId = src.sessionID;
 
     // Signature algorithms: direct view into extension.
     if (exts.has(ExtensionCode::SignatureAlgorithms))

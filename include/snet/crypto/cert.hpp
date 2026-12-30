@@ -34,6 +34,18 @@ public:
         return CertName::toString(subjectName);
     }
 
+    /// @return commonName (CN) of the certificate subject, or empty string.
+    static inline std::string commonName(const X509Cert* cert)
+    {
+        char buf[256] = {};
+        auto name = const_cast<X509Name*>(X509_get_subject_name(cert));
+        const int len = X509_NAME_get_text_by_NID(name, NID_commonName, buf, sizeof(buf));
+        return len > 0 ? std::string(buf, static_cast<size_t>(len)) : std::string{};
+    }
+
+    /// Make an independent copy of a certificate stack (certs are up-refed).
+    static CertStack1Ptr cloneStack(const CertStack* src);
+
     static X509NamePtr subjectName(X509Cert* cert);
 
     static X509NamePtr issuerName(X509Cert* cert);

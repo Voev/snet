@@ -69,7 +69,20 @@ public:
                     {
                         const auto& msg = rec->getHandshake<Certificate>();
 
-                        probe->result.chain = msg.getCertificates();
+                        auto certs = msg.getCertificates();
+                        crypto::CertStack1Ptr stack(sk_X509_new_null());
+                        for (const auto& cert : certs)
+                        {
+                            if (X509_up_ref(cert.get()) != 1)
+                                continue;
+                            if (sk_X509_push(stack.get(), cert.get()) <= 0)
+                            {
+                                X509_free(cert.get()); // undo the up-ref
+                                break;
+                            }
+                        }
+                        probe->result.chain = std::move(stack);
+
                         probe->result.status = ProbeResult::Status::Ok;
                         finish(*probe);
                         break;
@@ -87,7 +100,7 @@ public:
         if (!probe || probe->done.load())
             return;
 
-        probe->result.status = probe->result.chain.empty()
+        probe->result.status = (!probe->result.chain || sk_X509_num(probe->result.chain.get()) == 0)
             ? ProbeResult::Status::NoCertificate
             : ProbeResult::Status::Ok;
         finish(*probe);

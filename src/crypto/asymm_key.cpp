@@ -2,6 +2,7 @@
 #include <openssl/store.h>
 #include <openssl/ui.h>
 #include <openssl/err.h>
+#include <openssl/dh.h>
 
 #if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
 #include <openssl/core_names.h>
@@ -224,6 +225,56 @@ void AsymmKey::setEncodedPublicKey(Key* key, nonstd::span<const uint8_t> value)
     ThrowIfFalse(0 < EVP_PKEY_set1_encoded_public_key(key, value.data(), value.size_bytes()));
 #else  // (OPENSSL_VERSION_NUMBER >= 0x30000000L)
     ThrowIfFalse(0 < EVP_PKEY_set1_tls_encodedpoint(key, value.data(), value.size_bytes()));
+#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+}
+
+namespace
+{
+
+std::vector<uint8_t> bnToVector(const BIGNUM* bn)
+{
+    casket::ThrowIfTrue(bn == nullptr, "Null DH BIGNUM");
+    const int size = BN_num_bytes(bn);
+    casket::ThrowIfTrue(size <= 0, "Empty DH BIGNUM");
+
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    casket::ThrowIfTrue(BN_bn2bin(bn, data.data()) != size, "Failed to convert DH BIGNUM");
+    return data;
+}
+
+} // namespace
+
+std::vector<uint8_t> AsymmKey::getDhPrime(Key* key)
+{
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    BIGNUM* bn{nullptr};
+    ThrowIfFalse(0 < EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_FFC_P, &bn));
+    Finally freeBn([bn]() { BN_free(bn); });
+    return bnToVector(bn);
+#else  // (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    const DH* dh = EVP_PKEY_get0_DH(key);
+    ThrowIfTrue(dh == nullptr);
+
+    const BIGNUM* p{nullptr};
+    DH_get0_pqg(dh, &p, nullptr, nullptr);
+    return bnToVector(p);
+#endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
+}
+
+std::vector<uint8_t> AsymmKey::getDhGenerator(Key* key)
+{
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    BIGNUM* bn{nullptr};
+    ThrowIfFalse(0 < EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_FFC_G, &bn));
+    Finally freeBn([bn]() { BN_free(bn); });
+    return bnToVector(bn);
+#else  // (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    const DH* dh = EVP_PKEY_get0_DH(key);
+    ThrowIfTrue(dh == nullptr);
+
+    const BIGNUM* g{nullptr};
+    DH_get0_pqg(dh, nullptr, nullptr, &g);
+    return bnToVector(g);
 #endif // !(OPENSSL_VERSION_NUMBER >= 0x30000000L)
 }
 

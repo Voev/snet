@@ -2,6 +2,7 @@
 #include <openssl/x509_vfy.h>
 
 #include <snet/crypto/cert_verifier.hpp>
+#include <snet/crypto/cert.hpp>
 #include <snet/crypto/cert_manager.hpp>
 
 #include <snet/crypto/error_code.hpp>
@@ -53,6 +54,18 @@ std::error_code CertVerifier::verify(X509Cert* cert) noexcept
     }
 
     return verify::MakeErrorCode(verify::Error::No);
+}
+
+CertVerifier& CertVerifier::setChain(CertStack* chain)
+{
+    // X509_STORE_CTX_set0_untrusted() takes ownership of the stack and
+    // releases every certificate in it, so pass a cloned stack holding owned
+    // copies (the input stack stays with the caller).
+    auto owned = Cert::cloneStack(chain);
+    auto raw = owned.release();
+    X509_STORE_CTX_set0_untrusted(ctx_, raw);
+    crypto::ThrowIfTrue(X509_STORE_CTX_get0_untrusted(ctx_) != raw);
+    return *this;
 }
 
 } // namespace snet::crypto

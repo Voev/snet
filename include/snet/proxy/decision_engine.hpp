@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <snet/crypto/cert.hpp>
 #include <snet/probe/i_probe_client.hpp>
 #include <snet/proxy/decision_cache.hpp>
 #include <snet/proxy/proxy_types.hpp>
@@ -19,7 +20,9 @@ namespace snet::proxy
 
 /// Decision policy: maps SNI and certificate chain to a verdict.
 /// Implemented in main as a lambda, registered once.
-using InspectionPolicy = std::function<InspectionDecision(nonstd::string_view sni, const CertificateChain& chain)>;
+/// @param chain Probed certificate chain (owning stack lives in the
+///              engine during the call), or null when the probe failed.
+using InspectionPolicy = std::function<InspectionDecision(nonstd::string_view sni, const CertStack* chain)>;
 
 /// Decision engine: cache + probe + deduplication.
 ///
@@ -34,6 +37,11 @@ using InspectionPolicy = std::function<InspectionDecision(nonstd::string_view sn
 class TlsDecisionEngine
 {
 public:
+    /// Completion callback: decision plus the probed certificate chain
+    /// (owned by the cache; the raw view is only valid during the call).
+    /// Null chain when the probe failed.
+    using DecisionCallback = std::function<void(InspectionDecision, const CertStack*)>;
+
     /// @param[in] probe  Probe client connection used to fetch the certificate chain.
     /// @param[in] cache  Decision cache keyed by SNI.
     /// @param[in] policy Verdict policy applied on probe success.
@@ -49,17 +57,23 @@ public:
     /// Resolves from cache if possible; otherwise starts or joins an
     /// in-flight probe for the given SNI.
     ///
-    /// @param[in] sni        Server Name Indication to resolve.
+    /// @param[in] sni        Server Name Indication to resolve; may be empty
+    ///                       — then the probe runs without SNI and the name
+    ///                       is resolved from the leaf certificate's CN.
     /// @param[in] serverIP   Upstream server address for the probe.
     /// @param[in] serverPort Upstream server port for the probe.
-    /// @param[in] cb         Completion callback receiving the decision.
+    /// @param[in] cb         Completion callback receiving the decision and,
+    ///                       when available, the probed certificate chain.
     void request(std::string sni, const snet::layers::IPAddress& serverIP, uint16_t serverPort, uint32_t downstreamKey,
-                 std::function<void(InspectionDecision)> cb)
+                 DecisionCallback cb)
     {
-        // 1. Cache.
-        if (auto cached = cache_.lookup(sni))
+        // 1. Cache. Empty SNI is keyed by server address: no-SNI clients
+        // hitting different servers must not share a verdict.
+        const std::string key = sni.empty() ? noSniKey(serverIP, serverPort) : sni;
+
+        if (auto cached = cache_.lookup(key))
         {
-            cb(*cached);
+            cb(cached->decision, cached->chain);
             return;
         }
 
@@ -67,7 +81,7 @@ public:
         std::shared_ptr<InFlight> inflight;
         {
             std::lock_guard lock(mtx_);
-            auto it = inFlight_.find(sni);
+            auto it = inFlight_.find(key);
             if (it != inFlight_.end())
             {
                 inflight = it->second;
@@ -76,13 +90,13 @@ public:
             }
 
             inflight = std::make_shared<InFlight>();
+            inflight->key = key;
             inflight->sni = sni;
             inflight->waiters.push_back(std::move(cb));
-            inFlight_[sni] = inflight;
+            inFlight_[key] = inflight;
         }
 
         // 3. Start probe.
-        std::cout << "Probe server: " << serverIP << ":" << serverPort << "[" << sni << "]" << std::endl;
         probe_.asyncProbe(sni,
                           serverIP,
                           serverPort,
@@ -101,38 +115,72 @@ public:
     }
 
 private:
-    /// State for a single in-flight probe keyed by SNI.
+    /// State for a single in-flight probe keyed by cache key.
     struct InFlight
     {
-        std::string sni;                                              ///< SNI this probe was started for.
-        std::vector<std::function<void(InspectionDecision)>> waiters; ///< Callbacks awaiting the verdict.
+        std::string key;                                       ///< Cache/dedup key (address-based when no SNI).
+        std::string sni;                                       ///< Requested SNI (empty for no-SNI probes).
+        std::vector<DecisionCallback> waiters;                 ///< Callbacks awaiting the verdict.
     };
+
+    /// Cache key for a connection without SNI: the server address is the
+    /// only identity available. The space makes it uncollidable with a
+    /// real hostname.
+    static std::string noSniKey(const snet::layers::IPAddress& serverIP, uint16_t serverPort)
+    {
+        return "no-sni " + serverIP.toString() + " " + std::to_string(serverPort);
+    }
 
     /// Finalize a probe: apply policy, store the decision in cache,
     /// remove the in-flight entry, and notify all waiters.
+    ///
+    /// A probe started without SNI resolves the name from the leaf
+    /// certificate's commonName; the cache is then enriched under both
+    /// the resolved name (so later SNI requests hit it) and the original
+    /// (empty) request key (so later no-SNI requests hit it).
     ///
     /// @param[in] inflight In-flight entry the probe belongs to.
     /// @param[in] result   Probe result (chain on success, error otherwise).
     void onProbeComplete(const std::shared_ptr<InFlight>& inflight, probe::ProbeResult result)
     {
         InspectionDecision decision = InspectionDecision::Bypass;
+        crypto::CertStack1Ptr chain;
+        std::string name = inflight->sni;
 
         if (result.status == probe::ProbeResult::Status::Ok)
         {
-            decision = policy_ ? policy_(inflight->sni, result.chain) : InspectionDecision::Bypass;
+            if (name.empty() && result.chain && sk_X509_num(result.chain.get()) > 0)
+                name = crypto::Cert::commonName(sk_X509_value(result.chain.get(), 0));
+
+            decision = policy_ ? policy_(name, result.chain.get()) : InspectionDecision::Bypass;
+
+            if (result.chain && sk_X509_num(result.chain.get()) > 0)
+                chain = std::move(result.chain);
         }
         else
         {
-            CSK_LOG_WARNING("probe for %s failed: %s, defaulting to Bypass", inflight->sni.c_str());
+            CSK_LOG_WARNING("probe for %s failed, defaulting to Bypass", inflight->key.c_str());
         }
 
-        cache_.store(inflight->sni, decision);
+        // The cache takes ownership; waiters below get a raw view that
+        // stays valid because the cache keeps the entry alive.
+        const CertStack* chainView = chain.get();
+
+        // Store under the resolved name (CN for no-SNI probes — enriches
+        // later requests carrying that SNI) and, when it differs, under the
+        // original request key (so identical requests hit the cache).
+        const std::string& primary = name.empty() ? inflight->key : name;
+        crypto::CertStack1Ptr dup = (primary != inflight->key) ? crypto::Cert::cloneStack(chainView) : nullptr;
+
+        cache_.store(primary, decision, std::move(chain));
+        if (dup)
+            cache_.store(inflight->key, decision, std::move(dup));
 
         // Extract waiters under the lock and remove the in-flight entry.
-        std::vector<std::function<void(InspectionDecision)>> waiters;
+        std::vector<DecisionCallback> waiters;
         {
             std::lock_guard lock(mtx_);
-            auto it = inFlight_.find(inflight->sni);
+            auto it = inFlight_.find(inflight->key);
             if (it != inFlight_.end())
             {
                 waiters = std::move(it->second->waiters);
@@ -141,7 +189,7 @@ private:
         }
 
         for (auto& cb : waiters)
-            cb(decision);
+            cb(decision, chainView);
     }
 
     probe::IProbeClient& probe_; ///< Probe connection (not owned).
@@ -149,7 +197,7 @@ private:
     InspectionPolicy policy_; ///< Verdict policy.
 
     mutable std::mutex mtx_;                                              ///< Guards inFlight_.
-    std::unordered_map<std::string, std::shared_ptr<InFlight>> inFlight_; ///< Active probes keyed by SNI.
+    std::unordered_map<std::string, std::shared_ptr<InFlight>> inFlight_; ///< Active probes keyed by cache key.
 };
 
 } // namespace snet::proxy

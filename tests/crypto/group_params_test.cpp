@@ -1,7 +1,10 @@
+#include <cstring>
+#include <array>
 #include <gtest/gtest.h>
 #include <snet/crypto/asymm_key.hpp>
 #include <snet/crypto/group_params.hpp>
 #include <snet/crypto/exception.hpp>
+#include <casket/nonstd/span.hpp>
 
 using namespace snet::crypto;
 using namespace testing;
@@ -59,12 +62,18 @@ TEST_P(GroupParamsDeriveTest, DeriveSharedKey)
     ASSERT_NO_THROW(clientKey = GroupParams::generateKeyByParams(std::get<0>(params)));
     ASSERT_NO_THROW(serverKey = GroupParams::generateKeyByParams(std::get<0>(params)));
 
-    std::vector<uint8_t> sharedKeyA;
-    std::vector<uint8_t> sharedKeyB;
-    ASSERT_NO_THROW(sharedKeyA = GroupParams::deriveSecret(clientKey, serverKey, std::get<1>(params)));
-    ASSERT_NO_THROW(sharedKeyB = GroupParams::deriveSecret(serverKey, clientKey, std::get<1>(params)));
+    std::array<uint8_t, 1024> sharedKeyABuffer;
+    std::array<uint8_t, 1024> sharedKeyBBuffer;
+    size_t sharedKeyALength = 0;
+    size_t sharedKeyBLength = 0;
 
-    ASSERT_EQ(sharedKeyA, sharedKeyB);
+    ASSERT_NO_THROW(sharedKeyALength =
+                        GroupParams::deriveSecret(clientKey, serverKey, std::get<1>(params), sharedKeyABuffer));
+    ASSERT_NO_THROW(sharedKeyBLength =
+                        GroupParams::deriveSecret(serverKey, clientKey, std::get<1>(params), sharedKeyBBuffer));
+
+    ASSERT_EQ(sharedKeyALength, sharedKeyBLength);
+    ASSERT_EQ(std::memcmp(sharedKeyABuffer.data(), sharedKeyBBuffer.data(), sharedKeyALength), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(ECDH, GroupParamsDeriveTest, Combine(ValuesIn(GroupParams::getSupported()), Bool()), DeriveTestName);

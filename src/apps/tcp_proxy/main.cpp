@@ -254,11 +254,12 @@ int main(int argc, char* argv[])
          */
         snet::proxy::DecisionCache cache{snet::proxy::DecisionCache::Config{}};
         auto policy = [](std::string_view sni,
-                         const snet::proxy::CertificateChain& chain) -> snet::proxy::InspectionDecision
+                         const CertStack* chain) -> snet::proxy::InspectionDecision
         {
+            /// @todo: make it configurable.
             (void)sni;
             (void)chain;
-            return snet::proxy::InspectionDecision::Bypass;
+            return snet::proxy::InspectionDecision::Mitm;
         };
 
         ProbeConnector<SessionManager> connector(mgr, *sessionTx.get());
@@ -270,8 +271,18 @@ int main(int argc, char* argv[])
          */
         
         auto clientAcceptor = std::make_shared<ProxyAcceptor<SessionManager>>(&mgr, sessionTx.get(), ip1);
+
+        /**
+         * MITM forging: leaf key is generated once by the consumer;
+         * resigned certificates are cached by snet::pki::CertCache and
+         * signed by the PKI manager daemon over its unix socket.
+         */
+        snet::pki::CacheConfig pkiCfg;
+        pkiCfg.socketPath = "snet_pkimgr.sock"; /// @todo: make it configurable.
+        auto certCache = std::make_shared<snet::pki::CertCache>(pkiCfg);
+
         auto clientConsumer = std::make_shared<ProxyConsumer<SessionManager>>(
-            &mgr, sessionTx.get(), &engine, clientAcceptor.get());
+            &mgr, sessionTx.get(), &engine, clientAcceptor.get(), certCache.get(), "snet_proxy_leaf");
 
         ProbeAcceptorConfig accCfg;
         accCfg.preferredVersion = snet::tls::ProtocolVersion::TLSv1_2;
