@@ -334,7 +334,8 @@ private:
             if (!mitmLeafKey_)
                 mitmLeafKey_ = crypto::RsaAsymmKey::generate(2048);
 
-            auto forged = certCache_->get(sk_X509_value(chain, 0), certPolicy_, mitmLeafKey_.get());
+            auto forged = certCache_->getBlocking(sk_X509_value(chain, 0), certPolicy_, mitmLeafKey_.get(),
+                    std::chrono::milliseconds(1000));
             if (!forged)
                 return false; // cache miss — async enrichment started, Bypass for now
 

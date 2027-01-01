@@ -73,7 +73,7 @@ public:
                         crypto::CertStack1Ptr stack(sk_X509_new_null());
                         for (const auto& cert : certs)
                         {
-                            if (X509_up_ref(cert.get()) != 1)
+                            if (!cert || X509_up_ref(cert.get()) != 1)
                                 continue;
                             if (sk_X509_push(stack.get(), cert.get()) <= 0)
                             {

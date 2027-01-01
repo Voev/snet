@@ -69,10 +69,10 @@ struct Certificate final
             [](const auto& msg) -> std::vector<crypto::X509CertPtr>
             {
                 std::vector<crypto::X509CertPtr> certs;
-                certs.reserve(msg.entryList.size());
-                for (const auto& entry : msg.entryList)
+                certs.reserve(msg.entryCount);
+                for (std::size_t i = 0; i < msg.entryCount; ++i)
                 {
-                    certs.push_back(crypto::Cert::fromBuffer(entry.certData));
+                    certs.push_back(crypto::Cert::fromBuffer(msg.entryList[i].certData));
                 }
                 return certs;
             },

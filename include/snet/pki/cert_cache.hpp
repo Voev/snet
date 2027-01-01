@@ -20,6 +20,7 @@
 
 #include <snet/crypto/cert.hpp>
 #include <snet/crypto/asymm_key.hpp>
+#include <snet/crypto/cert_authority.hpp>
 
 namespace snet::pki
 {
@@ -233,6 +234,8 @@ private:
     L2CertCache l2Cache;
     std::vector<ClientSlot> clients_;
     WorkerPool workerPool;
+    /// @todo TEMPORARY: in-process CA, see setLocalCA().
+    std::shared_ptr<crypto::CertAuthority> localCA_;
 
     static inline thread_local std::unique_ptr<L1CertCache> tl_L1Cache;
     static inline thread_local Clock::time_point tl_L2Refresh;
@@ -295,26 +298,53 @@ public:
         return nullptr;
     }
 
+    crypto::X509CertPtr peek(X509Cert* originCert)
+    {
+        if (!originCert)
+            return nullptr;
+
+        ensureL1Cache();
+
+        auto key = CertFingerprintGenerator::generate(originCert, EVP_sha1());
+        auto now = Clock::now();
+
+        if (auto value = tl_L1Cache->get(key, now))
+        {
+            return crypto::Cert::shallowCopy(*value);
+        }
+
+        if (auto val = l2Cache.get(key, now))
+        {
+            promoteToL1(key, crypto::Cert::shallowCopy(*val), now);
+            return crypto::Cert::shallowCopy(*val);
+        }
+
+        return nullptr;
+    }
+
     crypto::X509CertPtr getBlocking(X509Cert* originCert, const std::string& policy, Key* forgedKey,
                                     std::chrono::milliseconds timeout)
     {
         auto start = Clock::now();
 
-        while (true)
+        // Kick enrichment once, then poll the cache only.
+        if (auto val = get(originCert, policy, forgedKey))
         {
-            if (auto val = get(originCert, policy, forgedKey))
+            return val;
+        }
+
+        while (Clock::now() - start <= timeout)
+        {
+            if (auto val = peek(originCert))
             {
                 return val;
             }
 
-            if (Clock::now() - start > timeout)
-            {
-                std::cerr << "Timeout waiting for certificate enrichment" << std::endl;
-                return nullptr;
-            }
-
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+
+        std::cerr << "Timeout waiting for certificate enrichment" << std::endl;
+        return nullptr;
     }
 
     struct CacheStats
@@ -345,6 +375,14 @@ public:
         ensureL1Cache();
     }
 
+    /// @brief Installs an in-process CA used to re-sign forged certificates.
+    /// @todo TEMPORARY until the snet_pki_manager daemon is deployed; drop
+    ///       together with the stub in enrichCertificate().
+    void setLocalCA(std::shared_ptr<crypto::CertAuthority> ca)
+    {
+        localCA_ = std::move(ca);
+    }
+
 private:
     static std::vector<ClientSlot> createClients(const CacheConfig& cfg)
     {
@@ -359,6 +397,36 @@ private:
     crypto::X509CertPtr enrichCertificate(size_t workerId, const std::string& policy, const std::string& originCert,
                                           const std::string& publicKey)
     {
+        /// @todo TEMPORARY stub: re-sign in-process with a locally loaded CA.
+        ///       Out-of-process signing via the snet_pki_manager daemon over
+        ///       its unix socket is disabled for now (commented out below);
+        ///       restore it once daemon deployment is sorted out.
+        (void)workerId;
+        (void)policy;
+
+        if (!localCA_)
+        {
+            std::cerr << "no local CA configured for in-process re-signing" << std::endl;
+            return nullptr;
+        }
+
+        auto origin = crypto::Cert::fromBase64(originCert);
+        if (!origin)
+        {
+            std::cerr << "failed to decode origin certificate" << std::endl;
+            return nullptr;
+        }
+
+        auto subjectKey = crypto::AsymmKey::fromBase64(KeyType::Public, publicKey);
+        if (!subjectKey)
+        {
+            std::cerr << "failed to decode subject public key" << std::endl;
+            return nullptr;
+        }
+
+        return localCA_->resign(subjectKey.get(), origin.get());
+
+        /* @todo pki-manager: external re-signing over unix socket, disabled, see above.
         auto& slot = clients_[workerId];
 
         if (!slot.connected)
@@ -419,6 +487,7 @@ private:
         }
 
         return crypto::Cert::fromBase64(response->body.value());
+        */
     }
 
     void promoteToL1(const CertFingerprint& fingerprint, crypto::X509CertPtr value, Clock::time_point now)

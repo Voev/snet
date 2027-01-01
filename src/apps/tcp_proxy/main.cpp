@@ -281,8 +281,13 @@ int main(int argc, char* argv[])
         pkiCfg.socketPath = "snet_pkimgr.sock"; /// @todo: make it configurable.
         auto certCache = std::make_shared<snet::pki::CertCache>(pkiCfg);
 
+        auto rkey = snet::crypto::RsaAsymmKey::generate(2048);
+        auto certAuth = std::make_shared<snet::crypto::CertAuthority>(std::move(rkey), "CN=MITM CA");
+
+        certCache->setLocalCA(certAuth);
+
         auto clientConsumer = std::make_shared<ProxyConsumer<SessionManager>>(
-            &mgr, sessionTx.get(), &engine, clientAcceptor.get(), certCache.get(), "snet_proxy_leaf");
+            &mgr, sessionTx.get(), &engine, clientAcceptor.get(), certCache.get(), "test_policy_1");
 
         ProbeAcceptorConfig accCfg;
         accCfg.preferredVersion = snet::tls::ProtocolVersion::TLSv1_2;
