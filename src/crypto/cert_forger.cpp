@@ -24,8 +24,8 @@ X509CertPtr CertForger::resign(Key* forgedKey, X509Cert* originCert)
     builder.signedBy(caKey_, caCert_);
     builder.setPublicKey(forgedKey);
 
-    builder.setIssuerName(X509_get_issuer_name(originCert));
     builder.setSubjectName(X509_get_subject_name(originCert));
+    builder.setIssuerName(X509_get_subject_name(caCert_));
     builder.setNotBefore(X509_get0_notBefore(originCert));
     builder.setNotAfter(X509_get0_notAfter(originCert));
 
