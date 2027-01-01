@@ -50,7 +50,7 @@ X509CertPtr CertAuthority::resign(Key* forgedKey, X509Cert* originCert)
     builder.setPublicKey(forgedKey);
 
     builder.setSubjectName(X509_get_subject_name(originCert));
-    builder.setIssuerName(X509_get_issuer_name(cert_));
+    builder.setIssuerName(X509_get_subject_name(cert_));
 
     builder.setNotBefore(X509_get0_notBefore(originCert));
     builder.setNotAfter(X509_get0_notAfter(originCert));
@@ -131,7 +131,7 @@ X509CertPtr CertAuthority::generateCert(Key* subjectKey, Key* issuerKey, X509Cer
     {
         certBuilder.signedBy(issuerKey, issuerCert);
         certBuilder.setVersion(CertVersion::V3);
-        certBuilder.setIssuerName(X509_get_issuer_name(issuerCert));
+        certBuilder.setIssuerName(X509_get_subject_name(issuerCert));
         certBuilder.addExtension(NID_authority_key_identifier, "keyid");
         certBuilder.addExtension(NID_subject_key_identifier, "hash");
     }
