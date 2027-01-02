@@ -10,6 +10,8 @@ add_executable(${TEST_NAME} ${SOURCES})
 # Set dependencies
 target_link_libraries(${TEST_NAME}
     PRIVATE
+        casket
+        snet_config_parser
         GTest::GTest)
 
 # Discover tests
