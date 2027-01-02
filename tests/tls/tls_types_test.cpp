@@ -13,12 +13,11 @@ TEST(TlsTypesToStringTest, RecordType)
     EXPECT_EQ("None", toString(static_cast<RecordType>(99)));
 }
 
-TEST(TlsTypesToStringTest, RecordTypeUnmappedValues_BUG)
+TEST(TlsTypesToStringTest, RecordTypeInvalidAndHeartbeat)
 {
-    // toString has no cases for Invalid and Heartbeat: both report "None",
-    // losing the distinction between a null type and a real Heartbeat record
-    EXPECT_EQ("None", toString(RecordType::Invalid));
-    EXPECT_EQ("None", toString(RecordType::Heartbeat));
+    // toString distinguishes the null type from a real Heartbeat record
+    EXPECT_EQ("Invalid", toString(RecordType::Invalid));
+    EXPECT_EQ("Heartbeat", toString(RecordType::Heartbeat));
 }
 
 TEST(TlsTypesToStringTest, HandshakeType)

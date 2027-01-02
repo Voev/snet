@@ -11,12 +11,15 @@ namespace
 {
 
 // dst 01:02:03:04:05:06, src aa:bb:cc:dd:ee:ff, type IPv4
-const uint8_t kEthIPv4[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x08, 0x00};
+const uint8_t kEthIPv4[] = {
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+    0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+    0x08, 0x00
+};
 
 LayerInfo ethLayer(uint32_t offset = 0)
 {
-    return LayerInfo{
-        Ethernet, offset, sizeof(ethernet_header), static_cast<uint16_t>(offset + sizeof(ethernet_header))};
+    return LayerInfo{Ethernet, offset, sizeof(ethernet_header), static_cast<uint16_t>(offset + sizeof(ethernet_header))};
 }
 
 InMemoryPacket makePacket(std::vector<uint8_t> data = std::vector<uint8_t>(kEthIPv4, kEthIPv4 + sizeof(kEthIPv4)))

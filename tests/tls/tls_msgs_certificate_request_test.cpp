@@ -110,18 +110,16 @@ TEST(TLSv12CertificateRequestTest, RejectsMalformedSigAlgs)
     EXPECT_EQ(utils::DecodeError::SizeNotMultiple, msg.deserialize(empty));
 }
 
-TEST(TLSv12CertificateRequestTest, SerializeAllowsEmptyCertTypes_BUG)
+TEST(TLSv12CertificateRequestTest, SerializeRejectsEmptyCertTypes)
 {
-    // deserialize requires 1..255 cert types, but serialize happily emits a
-    // zero-length cert_types list: its own output is not re-parseable
+    // deserialize requires 1..255 cert types, so serialize refuses to emit a
+    // zero-length cert_types list that its own parser would reject
     TLSv12CertificateRequest msg;
 
     std::vector<uint8_t> buf(8, 0);
     const auto written = msg.serialize(nonstd::span<uint8_t>(buf.data(), buf.size()));
 
-    ASSERT_EQ(5u, written);
-    TLSv12CertificateRequest back;
-    EXPECT_TRUE(back.deserialize(nonstd::span<const uint8_t>(buf.data(), written)));
+    EXPECT_EQ(kSerializationFailed, written);
 }
 
 TEST(TLSv13CertificateRequestTest, RoundTrip)

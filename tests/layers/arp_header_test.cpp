@@ -23,7 +23,7 @@ const uint8_t kArpRequest[] = {
 
 LayerInfo arpLayer(uint16_t headerLength = sizeof(arp_header))
 {
-    return LayerInfo{ARP, 14, headerLength, (uint16_t)(14 + headerLength)};
+    return LayerInfo{ARP, 14, headerLength, static_cast<uint16_t>(14 + headerLength)};
 }
 
 InMemoryPacket makePacket(std::vector<uint8_t> data = std::vector<uint8_t>(kArpRequest, kArpRequest + sizeof(kArpRequest)))
@@ -122,9 +122,8 @@ TEST(ArpHeaderTest, ReplyAndUnknownOps)
     EXPECT_NE(std::string::npos, os.str().find("ARP Reply"));
 }
 
-TEST(ArpHeaderTest, DrarpOpsPrintedAsUnknown_BUG)
+TEST(ArpHeaderTest, DrarpOpsPrinted)
 {
-    // opToString has no cases for DrarpRequest(5)/DrarpReply(6)/DrarpError(7)
     auto data = std::vector<uint8_t>(kArpRequest, kArpRequest + sizeof(kArpRequest));
     data[14 + 6] = 0x00; data[14 + 7] = 0x05; // op = DrarpRequest
     auto pkt = makePacket(data);
@@ -135,20 +134,20 @@ TEST(ArpHeaderTest, DrarpOpsPrintedAsUnknown_BUG)
 
     std::ostringstream os;
     os << arp;
-    EXPECT_NE(std::string::npos, os.str().find("Unknown"));
+    EXPECT_NE(std::string::npos, os.str().find("DRARP Request"));
 }
 
-TEST(ArpHeaderTest, HardwareLenIsAttackerControlled_BUG)
+TEST(ArpHeaderTest, HardwareLenIsIgnoredForHwAddr)
 {
-    // senderHwAddr()/targetHwAddr() size the span by the in-packet hlen
-    // instead of the fixed 6 bytes present in the struct: a hostile hlen
-    // yields an out-of-bounds span (read past sha/tha)
+    // senderHwAddr()/targetHwAddr() are sized by the fixed 6 bytes present
+    // in the struct, not by the in-packet hlen: a hostile hlen cannot widen
+    // the span past the stored bytes
     auto data = std::vector<uint8_t>(kArpRequest, kArpRequest + sizeof(kArpRequest));
     data[14 + 4] = 17; // hlen = 17
     auto pkt = makePacket(data);
     ArpHeader arp;
     ASSERT_TRUE(arp.initialize(arpLayer(), *pkt.asPacket()));
 
-    EXPECT_EQ(17u, arp.senderHwAddr().size());
-    EXPECT_EQ(17u, arp.targetHwAddr().size());
+    EXPECT_EQ(6u, arp.senderHwAddr().size());
+    EXPECT_EQ(6u, arp.targetHwAddr().size());
 }

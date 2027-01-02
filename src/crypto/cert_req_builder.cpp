@@ -32,6 +32,10 @@ struct CertReqBuilder::Impl
         req.reset(X509_REQ_new());
         crypto::ThrowIfTrue(req == nullptr);
 
+        // PKCS#10 has a single valid version; without a default the in-memory
+        // request keeps version == -1 and X509_REQ_verify rejects it
+        crypto::ThrowIfFalse(X509_REQ_set_version(req.get(), static_cast<long>(CertReqVersion::V1)));
+
         extensions.reset(sk_X509_EXTENSION_new_null());
         crypto::ThrowIfTrue(extensions == nullptr);
 
@@ -82,6 +86,8 @@ CertReqBuilder& CertReqBuilder::setPublicKey(Key* subjectPublicKey)
 
 CertReqBuilder& CertReqBuilder::addExtension(X509Ext* extension)
 {
+    crypto::ThrowIfTrue(extension == nullptr, "invalid extension name or value");
+
     X509ExtPtr dup{X509_EXTENSION_dup(extension)};
     crypto::ThrowIfTrue(dup == nullptr, "allocation error");
 

@@ -90,13 +90,21 @@ TEST_F(CertReqBuilderTest, BuildWithoutPublicKeyThrows)
     EXPECT_THROW(builder.setVersion(CertReqVersion::V1).setSubjectName("CN=No Pubkey").signWith(key_).build(), CryptoException);
 }
 
-TEST_F(CertReqBuilderTest, InvalidExtensionThrowsWithMisleadingMessage_BUG)
+TEST_F(CertReqBuilderTest, InvalidExtensionThrowsWithDescriptiveMessage)
 {
-    // X509V3_EXT_conf returns nullptr for a bad name/value, but addExtension
-    // reports it as "allocation error", hiding the real cause
+    // X509V3_EXT_conf returns nullptr for a bad name/value; addExtension
+    // reports that as an invalid extension, not as an "allocation error"
     CertReqBuilder builder;
 
-    EXPECT_THROW(builder.addExtension("noSuchExtension", "whatever"), CryptoException);
+    try
+    {
+        builder.addExtension("noSuchExtension", "whatever");
+        FAIL() << "expected CryptoException";
+    }
+    catch (const CryptoException& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("extension"), std::string::npos);
+    }
 }
 
 TEST_F(CertReqBuilderTest, BuilderIsReusableAfterBuild)
@@ -132,5 +140,18 @@ TEST_F(CertReqBuilderTest, ExplicitReset)
 
     CertExtOwningStackPtr exts = CertRequest::extensions(csr);
     EXPECT_TRUE(exts == nullptr || sk_X509_EXTENSION_num(exts.get()) == 0);
+    EXPECT_TRUE(CertRequest::verify(csr, key_));
+}
+
+TEST_F(CertReqBuilderTest, DefaultVersionMakesCsrVerifiable)
+{
+    // Impl::reset() sets the PKCS#10 version by default, so a request built
+    // without an explicit setVersion is verifiable in memory right away
+    CertReqBuilder builder;
+
+    X509ReqPtr csr;
+    ASSERT_NO_THROW(csr = builder.setSubjectName("CN=No Version").setPublicKey(key_).signWith(key_).build());
+
+    EXPECT_EQ(0, X509_REQ_get_version(csr));
     EXPECT_TRUE(CertRequest::verify(csr, key_));
 }

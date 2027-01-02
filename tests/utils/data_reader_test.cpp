@@ -63,14 +63,14 @@ TEST(DataReaderTest, Scalars)
     EXPECT_EQ(DecodeError::NotEnoughBytes, r.error());
 }
 
-TEST(DataReaderTest, Uint32ShortReadSetsNoError_BUG)
+TEST(DataReaderTest, Uint32ShortReadSetsError)
 {
     DataReader r(nonstd::span<const uint8_t>(gBuf.data(), 3));
 
     EXPECT_EQ(0u, r.get_uint32_t());
-    // unlike get_byte/get_uint16_t/get_uint24_t, the short read is silent:
-    // at_least_const() never records NotEnoughBytes and the offset stays put
-    EXPECT_TRUE(r.ok());
+    // like get_byte/get_uint16_t/get_uint24_t, the short read records
+    // NotEnoughBytes and the offset stays put
+    EXPECT_EQ(DecodeError::NotEnoughBytes, r.error());
     EXPECT_EQ(0u, r.read_so_far());
 }
 

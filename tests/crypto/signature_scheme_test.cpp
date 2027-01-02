@@ -26,12 +26,11 @@ TEST(SignatureSchemeTest, ToString)
     EXPECT_EQ("RSA_PSS_RSAE_SHA512", SignatureScheme(SignatureScheme::Code::RSA_PSS_RSAE_SHA512).toString());
 }
 
-TEST(SignatureSchemeTest, ToStringCopyPasteErrors_BUG)
+TEST(SignatureSchemeTest, ToStringSha224AndUnknown)
 {
-    // SHA224 variants report SHA256 names, and the fallback has a typo
-    EXPECT_EQ("DSA_SHA256", SignatureScheme(SignatureScheme::Code::DSA_SHA224).toString());
-    EXPECT_EQ("ECDSA_SHA256", SignatureScheme(SignatureScheme::Code::ECDSA_SHA224).toString());
-    EXPECT_EQ("UKNOWN", SignatureScheme(static_cast<uint16_t>(0x1234)).toString());
+    EXPECT_EQ("DSA_SHA224", SignatureScheme(SignatureScheme::Code::DSA_SHA224).toString());
+    EXPECT_EQ("ECDSA_SHA224", SignatureScheme(SignatureScheme::Code::ECDSA_SHA224).toString());
+    EXPECT_EQ("UNKNOWN", SignatureScheme(static_cast<uint16_t>(0x1234)).toString());
 }
 
 TEST(SignatureSchemeTest, GetHashAlgorithm)
@@ -58,11 +57,9 @@ TEST(SignatureSchemeTest, GetKeyAlgorithm)
     EXPECT_EQ(NID_undef, SignatureScheme().getKeyAlgorithm());
 }
 
-TEST(SignatureSchemeTest, GetKeyAlgorithmMissesRsaPkcs1Sha224_BUG)
+TEST(SignatureSchemeTest, GetKeyAlgorithmIncludesRsaPkcs1Sha224)
 {
-    // the RSA case list omits RSA_PKCS1_SHA224: it reports NID_undef,
-    // so isSuitableFor() cannot match it to an RSA key
-    EXPECT_EQ(NID_undef, SignatureScheme(SignatureScheme::Code::RSA_PKCS1_SHA224).getKeyAlgorithm());
+    EXPECT_EQ(EVP_PKEY_RSA, SignatureScheme(SignatureScheme::Code::RSA_PKCS1_SHA224).getKeyAlgorithm());
 }
 
 TEST(SignatureSchemeTest, IsSuitableForRsaKey)
@@ -74,14 +71,11 @@ TEST(SignatureSchemeTest, IsSuitableForRsaKey)
     EXPECT_FALSE(SignatureScheme(SignatureScheme::Code::ECDSA_SHA256).isSuitableFor(key));
 }
 
-TEST(SignatureSchemeTest, RsaPkcs1Sha224NeverMatchesAnyKey_BUG)
+TEST(SignatureSchemeTest, RsaPkcs1Sha224MatchesRsaKey)
 {
     auto key = RsaAsymmKey::generate(2048);
 
-    // getKeyAlgorithm() omits RSA_PKCS1_SHA224 -> NID_undef ("UNDEF"),
-    // so isSuitableFor() can never match it to a key: the scheme is
-    // silently unusable even though the key and digest are fine
-    EXPECT_FALSE(SignatureScheme(SignatureScheme::Code::RSA_PKCS1_SHA224).isSuitableFor(key));
+    EXPECT_TRUE(SignatureScheme(SignatureScheme::Code::RSA_PKCS1_SHA224).isSuitableFor(key));
     EXPECT_FALSE(SignatureScheme().isSuitableFor(key));
 }
 

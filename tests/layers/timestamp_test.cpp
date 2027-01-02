@@ -132,16 +132,15 @@ TEST(TimestampTest, UnixFormat)
               makeTimestamp().toString(Timestamp::Format::Unix));
 }
 
-TEST(TimestampTest, UnixFormatLosesMicrosecondPadding_BUG)
+TEST(TimestampTest, UnixFormatPadsMicroseconds)
 {
-    // BUG (src/layers/timestamp.cpp unixFormat): std::to_string is used for
-    // the microseconds part, so 1 microsecond prints as ".1" instead of
-    // ".000001"
+    // the microseconds part is zero-padded to 6 digits, as in the other
+    // formats: 1 microsecond prints as ".000001"
     timeval tv;
     tv.tv_sec = kEpochSec;
     tv.tv_usec = 1;
 
-    EXPECT_EQ("1000000000.1", Timestamp{tv}.toString(Timestamp::Format::Unix));
+    EXPECT_EQ("1000000000.000001", Timestamp{tv}.toString(Timestamp::Format::Unix));
 }
 
 TEST(TimestampTest, Iso8601Format)

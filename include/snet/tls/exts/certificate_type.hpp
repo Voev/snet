@@ -100,11 +100,12 @@ public:
                           nonstd::span<const CertificateType> serverPreference);
 
     /// @brief Checks whether the extension has an empty body.
-    /// @retval true  Only X.509 is offered (RFC 7250 §4.1: omit the extension).
+    /// @retval true  No types, or only X.509 is offered (RFC 7250 §4.1: omit
+    ///               the extension).
     /// @retval false Otherwise.
     bool empty() const noexcept
     {
-        return certTypes_.size() == 1 && certTypes_.front() == CertificateType::X509;
+        return certTypes_.empty() || (certTypes_.size() == 1 && certTypes_.front() == CertificateType::X509);
     }
 
     /// @brief Serializes the extension into @p output.
@@ -180,11 +181,11 @@ public:
                           nonstd::span<const CertificateType> serverPreference);
 
     /// @brief Checks whether the extension has an empty body.
-    /// @retval true  Only X.509 is offered (extension is omitted).
+    /// @retval true  No types, or only X.509 is offered (extension is omitted).
     /// @retval false Otherwise.
     bool empty() const noexcept
     {
-        return certTypes_.size() == 1 && certTypes_.front() == CertificateType::X509;
+        return certTypes_.empty() || (certTypes_.size() == 1 && certTypes_.front() == CertificateType::X509);
     }
 
     /// @brief Serializes the extension into @p output.

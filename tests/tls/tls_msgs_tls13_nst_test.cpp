@@ -79,8 +79,8 @@ TEST(TLSv13NSTTest, ExtsTotalMismatch)
 
 TEST(TLSv13NSTTest, TruncatedInput)
 {
-    // only lifetime present: ageAdd read is silently 0 (get_uint32_t bug),
-    // failure surfaces later at the nonce length field
+    // only lifetime present: the ageAdd read fails with NotEnoughBytes
+    // (get_uint32_t records the short read)
     const std::vector<uint8_t> in{0x00, 0x00, 0x00, 0x0A};
 
     TLSv13NewSessionTicket nst;

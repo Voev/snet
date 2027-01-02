@@ -35,17 +35,15 @@ TEST(Ipv6FragHeaderTest, FirstAndLastFragment)
     EXPECT_EQ(0, frag.getFragmentOffset());
 }
 
-TEST(Ipv6FragHeaderTest, NonZeroFragmentOffsetIsLost_BUG)
+TEST(Ipv6FragHeaderTest, NonZeroFragmentOffsetIsPreserved)
 {
-    // BUG (src/layers/l3/ipv6_exts.cpp IPv6FragmentationHeader ctor):
-    // host_to_be(fragOffset << 3) promotes the argument to int, so a 32-bit
-    // byte swap is done; the following & 0xf8ff then zeroes all offset bits.
-    // Any non-zero fragment offset ends up written as 0 on the wire.
+    // The ctor writes the 13-bit offset and the M flag into the 16-bit
+    // wire field with a 16-bit byte swap, so a non-zero offset survives
     IPv6FragmentationHeader frag(0xABCD0001, 16, false);
 
-    EXPECT_TRUE(frag.isMoreFragments()); // the M flag survives the masking
-    EXPECT_EQ(0, frag.getFragmentOffset()); // expected 16 - lost
-    EXPECT_TRUE(frag.isFirstFragment()); // misleading consequence of the bug
+    EXPECT_TRUE(frag.isMoreFragments());
+    EXPECT_EQ(16, frag.getFragmentOffset());
+    EXPECT_FALSE(frag.isFirstFragment());
     EXPECT_FALSE(frag.isLastFragment());
 }
 

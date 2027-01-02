@@ -39,29 +39,25 @@ TEST(ClientCertificateTypeTest, Serialize)
     EXPECT_EQ((std::vector<uint8_t>{2, 0, 2, 0, 0, 0, 0, 0}), out);
 }
 
-TEST(ClientCertificateTypeTest, SerializeFailureReturnsZeroNotSentinel_BUG)
+TEST(ClientCertificateTypeTest, SerializeFailureReturnsSentinel)
 {
-    // Header documents kSerializationFailed on failure, but
-    // detail::serializeCertificateTypes returns plain 0; callers comparing
-    // against kSerializationFailed will treat the failure as "0 bytes written"
+    // detail::serializeCertificateTypes reports failures with the
+    // kSerializationFailed sentinel, as the header documents
     ClientCertificateType ext{{CertificateType::X509, CertificateType::RawPublicKey}};
 
     std::vector<uint8_t> out(2);
-    EXPECT_EQ(0u, ext.serialize(Side::Client, out));
+    EXPECT_EQ(kSerializationFailed, ext.serialize(Side::Client, out));
 }
 
-TEST(ClientCertificateTypeTest, DeserializeRejectsValidNonEmptyList_BUG)
+TEST(ClientCertificateTypeTest, DeserializeAcceptsValidNonEmptyList)
 {
-    // parseCertificateTypes (client branch) checks
-    // `remaining_bytes() != typeBytes.size()`, but remaining after reading the
-    // value is the TRAILING byte count (0 for well-formed input), not the
-    // value length. Any non-empty advertised list is rejected with
-    // LengthOutOfRange: the client certificate_type extension cannot be parsed
     std::vector<uint8_t> data = {2, 0, 2};
 
     ClientCertificateType ext;
-    EXPECT_NE(utils::DecodeError::None, ext.deserialize(Side::Client, data));
-    EXPECT_TRUE(ext.types().empty());
+    ASSERT_EQ(utils::DecodeError::None, ext.deserialize(Side::Client, data));
+    ASSERT_EQ(2u, ext.types().size());
+    EXPECT_EQ(CertificateType::X509, ext.types()[0]);
+    EXPECT_EQ(CertificateType::RawPublicKey, ext.types()[1]);
 }
 
 TEST(ClientCertificateTypeTest, DeserializeAcceptsEmptyList)
@@ -73,16 +69,15 @@ TEST(ClientCertificateTypeTest, DeserializeAcceptsEmptyList)
     EXPECT_TRUE(ext.types().empty());
 }
 
-TEST(ClientCertificateTypeTest, DeserializeTrailingBytesWithMatchingCountStillFails)
+TEST(ClientCertificateTypeTest, DeserializeRejectsTrailingBytesWithMatchingCount)
 {
-    // When the trailing count equals the value size the broken length check
-    // passes and the values are pushed, but assert_done() still rejects the
-    // input — and the partial state is left behind (no strong guarantee)
+    // Trailing bytes are rejected by assert_done() and the partial parse is
+    // rolled back (strong guarantee)
     std::vector<uint8_t> data = {2, 0, 2, 0xFF, 0xFF};
 
     ClientCertificateType ext;
     EXPECT_NE(utils::DecodeError::None, ext.deserialize(Side::Client, data));
-    EXPECT_FALSE(ext.types().empty());
+    EXPECT_TRUE(ext.types().empty());
 }
 
 TEST(ClientCertificateTypeTest, DeserializeRejectsTrailingBytes)
@@ -103,10 +98,8 @@ TEST(ClientCertificateTypeTest, DeserializeRejectsTruncatedList)
     EXPECT_TRUE(ext.types().empty());
 }
 
-TEST(ClientCertificateTypeTest, RoundTripBrokenByDeserializeBug)
+TEST(ClientCertificateTypeTest, RoundTrip)
 {
-    // Serialization works, but the deserializer rejects the produced
-    // non-empty list (see DeserializeRejectsValidNonEmptyList_BUG)
     ClientCertificateType original{{CertificateType::RawPublicKey, CertificateType::X509}};
 
     std::vector<uint8_t> wire(8);
@@ -114,7 +107,10 @@ TEST(ClientCertificateTypeTest, RoundTripBrokenByDeserializeBug)
 
     ClientCertificateType parsed;
     const nonstd::span<const uint8_t> exact{wire.data(), 3};
-    EXPECT_NE(utils::DecodeError::None, parsed.deserialize(Side::Client, exact));
+    ASSERT_EQ(utils::DecodeError::None, parsed.deserialize(Side::Client, exact));
+    ASSERT_EQ(2u, parsed.types().size());
+    EXPECT_EQ(CertificateType::RawPublicKey, parsed.types()[0]);
+    EXPECT_EQ(CertificateType::X509, parsed.types()[1]);
 }
 
 TEST(ClientCertificateTypeTest, SelectionFirstServerPreferenceWins)
@@ -128,7 +124,7 @@ TEST(ClientCertificateTypeTest, SelectionFirstServerPreferenceWins)
     EXPECT_EQ(CertificateType::RawPublicKey, selected.selectedCertificateType());
 }
 
-TEST(ClientCertificateTypeTest, SelectionWithoutMatchIsEmptyButNotEmptyFlag_BUG)
+TEST(ClientCertificateTypeTest, SelectionWithoutMatchIsEmpty)
 {
     ClientCertificateType client{{CertificateType::X509}};
     const std::vector<CertificateType> pref{CertificateType::RawPublicKey};
@@ -136,10 +132,9 @@ TEST(ClientCertificateTypeTest, SelectionWithoutMatchIsEmptyButNotEmptyFlag_BUG)
     ClientCertificateType selected(client, pref);
 
     EXPECT_TRUE(selected.types().empty());
-    // The ctor comment in src/tls/exts/certificate_type.cpp claims empty()
-    // returns true here, but empty() only recognizes a single-X509 list,
-    // so the "omit the extension" decision cannot be made from empty()
-    EXPECT_FALSE(selected.empty());
+    // empty() recognizes the no-match result, so the "omit the extension"
+    // decision can be made from empty()
+    EXPECT_TRUE(selected.empty());
 }
 
 TEST(ClientCertificateTypeTest, EmptyFlagOnlyForSingleX509)
@@ -182,7 +177,7 @@ TEST(ServerCertificateTypeTest, SerializeRejectsMultipleTypes)
     ServerCertificateType ext{{CertificateType::X509, CertificateType::RawPublicKey}};
 
     std::vector<uint8_t> out(4);
-    EXPECT_EQ(0u, ext.serialize(Side::Server, out));
+    EXPECT_EQ(kSerializationFailed, ext.serialize(Side::Server, out));
 }
 
 TEST(ServerCertificateTypeTest, DeserializeSingleByte)
@@ -203,16 +198,15 @@ TEST(ServerCertificateTypeTest, DeserializeRejectsExtraBytes)
     EXPECT_NE(utils::DecodeError::None, ext.deserialize(Side::Server, data));
 }
 
-TEST(ServerCertificateTypeTest, DeserializeFailureLeavesPartialState_BUG)
+TEST(ServerCertificateTypeTest, DeserializeFailureLeavesNoPartialState)
 {
-    // Header promises "on failure the object is left empty (strong
-    // guarantee)", but the parsed byte stays in the vector: the error path
-    // does not roll out the partial parse
+    // The header promises "on failure the object is left empty (strong
+    // guarantee)": the error path rolls the partial parse back
     std::vector<uint8_t> data = {0, 1};
 
     ServerCertificateType ext;
     EXPECT_NE(utils::DecodeError::None, ext.deserialize(Side::Server, data));
-    EXPECT_FALSE(ext.types().empty());
+    EXPECT_TRUE(ext.types().empty());
 }
 
 TEST(ServerCertificateTypeTest, DeserializeAcceptsUnknownCode)

@@ -26,7 +26,9 @@ std::string Timestamp::iso8601Format(seconds_type sec, microseconds_type usec) c
 
 std::string Timestamp::unixFormat(seconds_type sec, microseconds_type usec) const
 {
-    return std::to_string(sec) + "." + std::to_string(usec);
+    std::ostringstream oss;
+    oss << sec << '.' << std::setfill('0') << std::setw(6) << usec;
+    return oss.str();
 }
 
 std::string Timestamp::humanReadableFormat(seconds_type sec) const

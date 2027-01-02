@@ -79,9 +79,9 @@ TEST(TLSv1NewSessionTicketTest, DeserializeMalformed)
     TLSv1NewSessionTicket nst;
     nst.ticketLifetime = 99;
 
-    // tooShort is misreported as TrailingBytes: get_uint32_t() checks room
-    // with at_least_const(), which never records NotEnoughBytes
-    EXPECT_EQ(utils::make_error_code(utils::DecodeError::TrailingBytes), nst.deserialize(tooShort));
+    // tooShort is reported as NotEnoughBytes: get_uint32_t() records the
+    // failed room check
+    EXPECT_EQ(utils::make_error_code(utils::DecodeError::NotEnoughBytes), nst.deserialize(tooShort));
     EXPECT_EQ(utils::make_error_code(utils::DecodeError::TrailingBytes), nst.deserialize(trailing));
     EXPECT_EQ(utils::make_error_code(utils::DecodeError::LengthOutOfRange), nst.deserialize(lenBeyondEnd));
 
@@ -91,19 +91,17 @@ TEST(TLSv1NewSessionTicketTest, DeserializeMalformed)
     EXPECT_EQ(0u, nst.ticket.size());
 }
 
-TEST(TLSv1NewSessionTicketTest, SilentUint32UnderflowAcceptsTruncated_BUG)
+TEST(TLSv1NewSessionTicketTest, RejectsTruncatedLifetime)
 {
-    // 3-byte input: too short for the 4-byte lifetime, but get_uint32_t()
-    // silently returns 0 without an error; the reader then re-parses from
-    // offset 0 and the message is ACCEPTED as a valid empty-ticket NST
+    // 3-byte input: too short for the 4-byte lifetime, get_uint32_t()
+    // records NotEnoughBytes and the message is rejected
     const std::vector<uint8_t> crafted{0x00, 0x01, 0xAB};
 
     TLSv1NewSessionTicket nst;
-    EXPECT_EQ(utils::make_error_code(utils::DecodeError::None), nst.deserialize(crafted));
+    EXPECT_EQ(utils::make_error_code(utils::DecodeError::NotEnoughBytes), nst.deserialize(crafted));
 
     EXPECT_EQ(0u, nst.ticketLifetime);
-    ASSERT_EQ(1u, nst.ticket.size());
-    EXPECT_EQ(0xAB, nst.ticket[0]);
+    EXPECT_EQ(0u, nst.ticket.size());
 }
 
 TEST(TLSv1NewSessionTicketTest, SerializeTooSmallReturnsSentinel)

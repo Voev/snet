@@ -50,6 +50,13 @@ std::error_code TLSv12CertificateRequest::deserialize(nonstd::span<const uint8_t
 
 std::size_t TLSv12CertificateRequest::serialize(nonstd::span<uint8_t> output) const noexcept
 {
+    // RFC 6066: cert_types is a 1..255 length field; a zero-length list is
+    // not re-parseable by deserialize(), reject it instead of emitting it.
+    if (certTypes.empty())
+    {
+        return kSerializationFailed;
+    }
+
     std::size_t pos = 0;
 
     {

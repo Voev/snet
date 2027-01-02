@@ -29,11 +29,6 @@ utils::DecodeError parseCertificateTypes(Side side, nonstd::span<const uint8_t> 
             return reader.take_error();
         }
 
-        if (reader.remaining_bytes() != typeBytes.size())
-        {
-            return utils::DecodeError::LengthOutOfRange;
-        }
-
         try
         {
             out.reserve(typeBytes.size());
@@ -67,6 +62,10 @@ utils::DecodeError parseCertificateTypes(Side side, nonstd::span<const uint8_t> 
     }
 
     reader.assert_done();
+    if (!reader.ok())
+    {
+        out.clear();
+    }
     return reader.take_error();
 }
 
@@ -76,18 +75,18 @@ std::size_t serializeCertificateTypes(Side side, nonstd::span<const CertificateT
     if (side == Side::Client)
     {
         if (types.size() > 255)
-            return 0;
+            return snet::kSerializationFailed;
         if (output.size_bytes() < 1 + types.size())
-            return 0;
+            return snet::kSerializationFailed;
         output[0] = static_cast<uint8_t>(types.size());
         for (std::size_t i = 0; i < types.size(); ++i)
             output[1 + i] = static_cast<uint8_t>(types[i]);
         return 1 + types.size();
     }
     if (types.size() != 1)
-        return 0;
+        return snet::kSerializationFailed;
     if (output.size_bytes() < 1)
-        return 0;
+        return snet::kSerializationFailed;
     output[0] = static_cast<uint8_t>(types[0]);
     return 1;
 }
