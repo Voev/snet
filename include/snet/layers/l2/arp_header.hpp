@@ -145,10 +145,12 @@ public:
     }
 
     /// @brief Gets the sender hardware address.
-    /// @return Span of hlen bytes containing the sender MAC.
+    /// @return Span of the 6 fixed-size MAC bytes present in the header.
+    /// @note Sized from the struct layout, not the in-packet hlen field:
+    ///       a hostile hlen must not widen the span past the stored bytes.
     nonstd::span<const uint8_t> senderHwAddr() const noexcept
     {
-        return {header_->sha, header_->hlen};
+        return {header_->sha, sizeof(header_->sha)};
     }
 
     /// @brief Gets the sender protocol address (raw, network byte order).
@@ -159,10 +161,12 @@ public:
     }
 
     /// @brief Gets the target hardware address.
-    /// @return Span of hlen bytes containing the target MAC.
+    /// @return Span of the 6 fixed-size MAC bytes present in the header.
+    /// @note Sized from the struct layout, not the in-packet hlen field:
+    ///       a hostile hlen must not widen the span past the stored bytes.
     nonstd::span<const uint8_t> targetHwAddr() const noexcept
     {
-        return {header_->tha, header_->hlen};
+        return {header_->tha, sizeof(header_->tha)};
     }
 
     /// @brief Gets the target protocol address (raw, network byte order).

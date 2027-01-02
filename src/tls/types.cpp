@@ -15,6 +15,10 @@ std::string toString(const RecordType type)
         return "ChangeCipherSpec";
     case RecordType::Alert:
         return "Alert";
+    case RecordType::Heartbeat:
+        return "Heartbeat";
+    case RecordType::Invalid:
+        return "Invalid";
     default:;
     };
     return "None";

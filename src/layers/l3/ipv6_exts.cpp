@@ -62,11 +62,11 @@ IPv6FragmentationHeader::IPv6FragmentationHeader(uint32_t fragId, uint16_t fragO
     fragHdr->id = host_to_be(fragId);
 
     fragOffset /= 8;
-    fragOffset = host_to_be(fragOffset << 3) & (uint16_t)0xf8ff;
+    uint16_t offsetAndFlags = static_cast<uint16_t>(fragOffset << 3);
     if (!lastFragment)
-        fragOffset = fragOffset | 0x0100;
+        offsetAndFlags |= 0x0001;
 
-    fragHdr->fragOffsetAndFlags = fragOffset;
+    fragHdr->fragOffsetAndFlags = host_to_be(offsetAndFlags);
 }
 
 bool IPv6FragmentationHeader::isFirstFragment() const
@@ -87,8 +87,10 @@ bool IPv6FragmentationHeader::isMoreFragments() const
 
 uint16_t IPv6FragmentationHeader::getFragmentOffset() const
 {
+    // cast keeps be_to_host() on a 16-bit swap: the & promotes to int,
+    // which would make it byte-swap 32 bits and destroy the offset
     uint16_t fragOffset =
-        (be_to_host(getFragHeader()->fragOffsetAndFlags & (uint16_t)0xf8ff) >> 3) * 8;
+        (be_to_host(static_cast<uint16_t>(getFragHeader()->fragOffsetAndFlags & (uint16_t)0xf8ff)) >> 3) * 8;
     return fragOffset;
 }
 

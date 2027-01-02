@@ -36,7 +36,7 @@ nonstd::string_view SignatureScheme::toString() const noexcept
     case DSA_SHA1:
         return "DSA_SHA1";
     case DSA_SHA224:
-        return "DSA_SHA256";
+        return "DSA_SHA224";
     case DSA_SHA384:
         return "DSA_SHA384";
     case DSA_SHA512:
@@ -47,7 +47,7 @@ nonstd::string_view SignatureScheme::toString() const noexcept
     case ECDSA_SHA1:
         return "ECDSA_SHA1";
     case ECDSA_SHA224:
-        return "ECDSA_SHA256";
+        return "ECDSA_SHA224";
     case ECDSA_SHA384:
         return "ECDSA_SHA384";
     case ECDSA_SHA512:
@@ -73,7 +73,7 @@ nonstd::string_view SignatureScheme::toString() const noexcept
         return "RSA_PSS_SHA512";
 
     default:
-        return "UKNOWN";
+        return "UNKNOWN";
     }
 }
 
@@ -132,6 +132,7 @@ int SignatureScheme::getKeyAlgorithm() const noexcept
     {
     case RSA_PKCS1_MD5:
     case RSA_PKCS1_SHA1:
+    case RSA_PKCS1_SHA224:
     case RSA_PKCS1_SHA256:
     case RSA_PKCS1_SHA384:
     case RSA_PKCS1_SHA512:

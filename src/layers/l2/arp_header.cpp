@@ -46,6 +46,12 @@ const char* opToString(ArpOp op) noexcept
         return "InARP Request";
     case ArpOp::InarpReply:
         return "InARP Reply";
+    case ArpOp::DrarpRequest:
+        return "DRARP Request";
+    case ArpOp::DrarpReply:
+        return "DRARP Reply";
+    case ArpOp::DrarpError:
+        return "DRARP Error";
     case ArpOp::ArpNak:
         return "ARP NAK";
     default:

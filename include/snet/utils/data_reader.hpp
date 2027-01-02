@@ -137,7 +137,7 @@ public:
 
     uint32_t get_uint32_t()
     {
-        if (!at_least_const(4))
+        if (!at_least(4))
         {
             return 0;
         }
